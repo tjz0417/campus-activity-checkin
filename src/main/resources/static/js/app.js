@@ -1,0 +1,1078 @@
+const state = {
+    token: localStorage.getItem('cam_token') || null,
+    user: JSON.parse(localStorage.getItem('cam_user') || 'null'),
+    categories: [],
+    currentTab: 'discover',
+    checkinTarget: null,
+};
+
+// Campus map bounds (approx 850m x 550m campus viewport around 31.2304, 121.4737)
+const MAP_BOUNDS = {
+    minLat: 31.2275,
+    maxLat: 31.2345,
+    minLng: 121.4690,
+    maxLng: 121.4795,
+};
+
+const LANDMARKS = [
+    { name: '学术大礼堂', lat: 31.2304, lng: 121.4737 },
+    { name: '东区田径场', lat: 31.2330, lng: 121.4765 },
+    { name: '信息楼 B302', lat: 31.2292, lng: 121.4712 },
+    { name: '学生活动中心', lat: 31.2315, lng: 121.4721 },
+];
+
+document.addEventListener('DOMContentLoaded', async () => {
+    bindCanvasEvents();
+    await loadCategories();
+    if (state.token) {
+        try {
+            const me = await api('/api/auth/me');
+            state.user = me.user;
+            localStorage.setItem('cam_user', JSON.stringify(me.user));
+        } catch {
+            logout(false);
+        }
+    }
+    renderHeader();
+    switchTab('discover');
+});
+
+function escapeHtml(str) {
+    if (str === null || str === undefined) return '';
+    return String(str)
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;')
+        .replace(/"/g, '&quot;')
+        .replace(/'/g, '&#39;');
+}
+
+function fmtTime(t) {
+    if (!t) return '-';
+    return String(t).replace('T', ' ').slice(0, 16);
+}
+
+function showToast(msg, type = 'info') {
+    const el = document.getElementById('toast');
+    el.textContent = msg;
+    el.className = `toast ${type}`;
+    clearTimeout(window.__toastTimer);
+    window.__toastTimer = setTimeout(() => el.classList.add('hidden'), 3600);
+}
+
+async function api(url, options = {}) {
+    const headers = Object.assign({}, options.headers || {});
+    if (state.token) headers['Authorization'] = 'Bearer ' + state.token;
+    if (!(options.body instanceof FormData) && options.body && !headers['Content-Type']) {
+        headers['Content-Type'] = 'application/json';
+    }
+    const resp = await fetch(url, { ...options, headers });
+    const data = await resp.json().catch(() => ({}));
+    if (!resp.ok) {
+        throw new Error(data.message || `请求失败 (${resp.status})`);
+    }
+    return data;
+}
+
+function renderHeader() {
+    const nav = document.getElementById('navLinks');
+    const userBox = document.getElementById('userBox');
+    const role = state.user?.role;
+
+    const tabs = [{ id: 'discover', label: '活动广场' }];
+    if (role === 'STUDENT') tabs.push({ id: 'student', label: '我的中心' });
+    if (role === 'ORGANIZER' || role === 'ADMIN') tabs.push({ id: 'organizer', label: '组织者工作台' });
+    if (role === 'ADMIN') tabs.push({ id: 'admin', label: '管理员后台' });
+    if (role === 'ORGANIZER' || role === 'ADMIN') tabs.push({ id: 'lab', label: '实验验证台' });
+
+    nav.innerHTML = tabs.map(t =>
+        `<button class="nav-btn ${state.currentTab === t.id ? 'active' : ''}" onclick="switchTab('${t.id}')">${t.label}</button>`
+    ).join('');
+
+    if (state.user) {
+        const roleLabel = { STUDENT: '学生', ORGANIZER: '活动组织者', ADMIN: '系统管理员' }[role] || role;
+        userBox.innerHTML = `
+            <span class="role-pill">${roleLabel}</span>
+            <strong>${escapeHtml(state.user.fullName)}</strong>
+            <button class="btn small" onclick="logout(true)">退出</button>
+        `;
+    } else {
+        userBox.innerHTML = `<button class="btn primary small" onclick="openAuthModal('login')">登录 / 注册</button>`;
+    }
+}
+
+function switchTab(tabId) {
+    state.currentTab = tabId;
+    document.querySelectorAll('.tab-panel').forEach(p => p.classList.add('hidden'));
+    const target = document.getElementById('tab-' + tabId);
+    if (target) target.classList.remove('hidden');
+    renderHeader();
+
+    if (tabId === 'discover') loadPublicActivities();
+    if (tabId === 'student') loadStudentCenter();
+    if (tabId === 'organizer') loadOrganizerWorkspace();
+    if (tabId === 'admin') loadAdminDashboard();
+}
+
+// ==================== Auth ====================
+function openAuthModal(mode = 'login') {
+    setAuthMode(mode);
+    document.getElementById('authModal').classList.remove('hidden');
+}
+
+function closeModal(id) {
+    document.getElementById(id).classList.add('hidden');
+}
+
+function setAuthMode(mode) {
+    document.getElementById('loginForm').classList.toggle('hidden', mode !== 'login');
+    document.getElementById('registerForm').classList.toggle('hidden', mode !== 'register');
+    document.getElementById('authTabLogin').classList.toggle('active', mode === 'login');
+    document.getElementById('authTabRegister').classList.toggle('active', mode === 'register');
+}
+
+function fillDemo(u, p) {
+    document.getElementById('loginUsername').value = u;
+    document.getElementById('loginPassword').value = p;
+}
+
+async function submitLogin(e) {
+    e.preventDefault();
+    try {
+        const res = await api('/api/auth/login', {
+            method: 'POST',
+            body: JSON.stringify({
+                username: document.getElementById('loginUsername').value,
+                password: document.getElementById('loginPassword').value,
+            }),
+        });
+        state.token = res.token;
+        state.user = res.user;
+        localStorage.setItem('cam_token', res.token);
+        localStorage.setItem('cam_user', JSON.stringify(res.user));
+        closeModal('authModal');
+        showToast(`欢迎回来，${res.user.fullName}！`, 'success');
+        renderHeader();
+        switchTab('discover');
+    } catch (err) {
+        showToast(err.message, 'error');
+    }
+}
+
+async function submitRegister(e) {
+    e.preventDefault();
+    try {
+        const res = await api('/api/auth/register', {
+            method: 'POST',
+            body: JSON.stringify({
+                username: document.getElementById('regUsername').value,
+                password: document.getElementById('regPassword').value,
+                fullName: document.getElementById('regFullName').value,
+                studentNo: document.getElementById('regStudentNo').value,
+                department: document.getElementById('regDepartment').value,
+            }),
+        });
+        state.token = res.token;
+        state.user = res.user;
+        localStorage.setItem('cam_token', res.token);
+        localStorage.setItem('cam_user', JSON.stringify(res.user));
+        closeModal('authModal');
+        showToast('注册成功并已自动登录！', 'success');
+        renderHeader();
+        switchTab('discover');
+    } catch (err) {
+        showToast(err.message, 'error');
+    }
+}
+
+function logout(notify = true) {
+    state.token = null;
+    state.user = null;
+    localStorage.removeItem('cam_token');
+    localStorage.removeItem('cam_user');
+    renderHeader();
+    switchTab('discover');
+    if (notify) showToast('已退出登录');
+}
+
+// ==================== Categories & Discover ====================
+async function loadCategories() {
+    try {
+        const res = await api('/api/categories');
+        state.categories = res.data || [];
+        const sel = document.getElementById('filterCategory');
+        sel.innerHTML = '<option value="">全部分类</option>' +
+            state.categories.map(c => `<option value="${c.id}">${escapeHtml(c.name)}</option>`).join('');
+    } catch {}
+}
+
+async function loadPublicActivities() {
+    const kw = document.getElementById('searchKeyword').value.trim();
+    const cat = document.getElementById('filterCategory').value;
+    const tf = document.getElementById('filterTime').value;
+    const params = new URLSearchParams();
+    if (kw) params.set('keyword', kw);
+    if (cat) params.set('categoryId', cat);
+    if (tf && tf !== 'ALL') params.set('timeFilter', tf);
+
+    const grid = document.getElementById('activityGrid');
+    try {
+        const res = await api('/api/activities?' + params.toString());
+        const list = res.data || [];
+        if (!list.length) {
+            grid.innerHTML = '<div class="panel muted">暂无符合条件的校园活动。</div>';
+            return;
+        }
+        grid.innerHTML = list.map(renderActivityCard).join('');
+    } catch (err) {
+        grid.innerHTML = `<div class="panel muted">${escapeHtml(err.message)}</div>`;
+    }
+}
+
+function renderActivityCard(a) {
+    const pct = Math.min(100, Math.round((a.registeredCount / Math.max(1, a.maxCapacity)) * 100));
+    const myReg = a.myRegistration;
+    const isRegistered = myReg && myReg.status === 'REGISTERED';
+    const isStudent = state.user?.role === 'STUDENT';
+
+    let actionBtn = '';
+    if (!state.user) {
+        actionBtn = `<button class="btn primary small" onclick="openAuthModal('login')">登录后报名</button>`;
+    } else if (isStudent) {
+        if (isRegistered) {
+            if (myReg.checkedIn) {
+                actionBtn = `<span class="badge approved">已签到</span>`;
+            } else {
+                if (a.checkinOpen) {
+                    actionBtn += `<button class="btn success small" onclick="openCheckinModal(${a.id}, '${escapeHtml(a.title)}', ${a.fenceLat}, ${a.fenceLng}, ${a.fenceRadiusMeters})">现场签到</button>`;
+                }
+                actionBtn += `<button class="btn small danger-outline" onclick="cancelReg(${a.id})">取消报名</button>`;
+            }
+        } else {
+            actionBtn = `<button class="btn primary small" ${a.remainingSeats === 0 ? 'disabled' : ''} onclick="registerActivity(${a.id})">${a.remainingSeats === 0 ? '名额已满' : '立即报名'}</button>`;
+        }
+    }
+
+    const posterHtml = a.posterUrl
+        ? `<img src="${escapeHtml(a.posterUrl)}" alt="poster" />`
+        : `<span>${escapeHtml(a.categoryName)} · ${escapeHtml(a.locationName)}</span>`;
+
+    return `
+        <div class="card">
+            <div class="card-poster">${posterHtml}</div>
+            <div class="card-body">
+                <div class="meta-row">
+                    <span class="badge">${escapeHtml(a.categoryName)}</span>
+                    ${a.checkinOpen ? '<span class="badge checkin-open">签到已开启</span>' : ''}
+                    <span class="badge">围栏半径 ${a.fenceRadiusMeters}m</span>
+                </div>
+                <h3 class="card-title">${escapeHtml(a.title)}</h3>
+                <div class="muted">${escapeHtml(a.description.slice(0, 72))}${a.description.length > 72 ? '...' : ''}</div>
+                <div class="meta-row">
+                    <span>地点：${escapeHtml(a.locationName)}</span>
+                    <span>主办：${escapeHtml(a.organizerName)}</span>
+                </div>
+                <div class="meta-row">
+                    <span>时间：${fmtTime(a.eventStartTime)} ~ ${fmtTime(a.eventEndTime)}</span>
+                </div>
+                <div>
+                    <div class="meta-row" style="justify-content:space-between;margin-bottom:4px;">
+                        <span>已报名 ${a.registeredCount} / ${a.maxCapacity}</span>
+                        <span>剩余 ${a.remainingSeats} 名额</span>
+                    </div>
+                    <div class="progress-wrap"><div class="progress-bar" style="width:${pct}%"></div></div>
+                </div>
+                <div class="card-actions">
+                    <button class="btn small" onclick="openActivityDetail(${a.id})">查看详情</button>
+                    ${actionBtn}
+                </div>
+            </div>
+        </div>
+    `;
+}
+
+async function openActivityDetail(id) {
+    try {
+        const res = await api(`/api/activities/${id}`);
+        const a = res.data;
+        document.getElementById('detailModalTitle').textContent = a.title;
+
+        const noticesHtml = (a.notices && a.notices.length)
+            ? a.notices.map(n => `<div class="item-row"><div><strong>${escapeHtml(n.title)}</strong><div class="muted">${escapeHtml(n.content)}</div></div><span class="muted">${fmtTime(n.createdAt)}</span></div>`).join('')
+            : '<div class="muted">暂无活动通知</div>';
+
+        const reviewsHtml = (a.reviews && a.reviews.length)
+            ? a.reviews.map(r => `<div class="item-row"><div><strong>${escapeHtml(r.studentName)}</strong> · ${'★'.repeat(r.rating)}<div class="muted">${escapeHtml(r.comment || '无文字评价')}</div></div><span class="muted">${fmtTime(r.createdAt)}</span></div>`).join('')
+            : '<div class="muted">暂无学生评价</div>';
+
+        const canReview = state.user?.role === 'STUDENT' && a.myRegistration && a.myRegistration.status === 'REGISTERED';
+        const reviewFormHtml = canReview ? `
+            <form onsubmit="submitReview(event, ${a.id})" style="margin-top:12px;padding-top:12px;border-top:1px solid var(--border);">
+                <h4>发表我的活动评分与评价</h4>
+                <div class="inline-form">
+                    <label>评分
+                        <select id="rvRating">
+                            <option value="5">5 星（非常满意）</option>
+                            <option value="4">4 星（满意）</option>
+                            <option value="3">3 星（一般）</option>
+                            <option value="2">2 星（较差）</option>
+                            <option value="1">1 星（很不满意）</option>
+                        </select>
+                    </label>
+                    <label style="flex:1;">评价内容 <input id="rvComment" placeholder="分享你的活动体验..." /></label>
+                    <button class="btn primary" type="submit">提交评价</button>
+                </div>
+            </form>
+        ` : '';
+
+        document.getElementById('detailModalBody').innerHTML = `
+            ${a.posterUrl ? `<img src="${escapeHtml(a.posterUrl)}" style="width:100%;max-height:240px;object-fit:cover;border-radius:10px;margin-bottom:12px;" />` : ''}
+            <p>${escapeHtml(a.description)}</p>
+            <div class="panel" style="background:#f8fafc;margin-bottom:14px;">
+                <div><strong>活动地点：</strong>${escapeHtml(a.locationName)}（电子围栏中心: ${a.fenceLat.toFixed(6)}, ${a.fenceLng.toFixed(6)}，允许半径 ${a.fenceRadiusMeters} 米）</div>
+                <div><strong>报名时间：</strong>${fmtTime(a.regStartTime)} ~ ${fmtTime(a.regEndTime)}</div>
+                <div><strong>举办时间：</strong>${fmtTime(a.eventStartTime)} ~ ${fmtTime(a.eventEndTime)}</div>
+                <div><strong>名额情况：</strong>${a.registeredCount} / ${a.maxCapacity}（剩余 ${a.remainingSeats}）</div>
+                <div><strong>签到状态：</strong>${a.checkinOpen ? '已开启（截止 ' + fmtTime(a.checkinCodeExpiresAt) + '）' : '未开启'}</div>
+            </div>
+            <h4>活动通知</h4>
+            ${noticesHtml}
+            <h4 style="margin-top:16px;">学生评价 (${(a.reviews || []).length})</h4>
+            ${reviewsHtml}
+            ${reviewFormHtml}
+        `;
+        document.getElementById('detailModal').classList.remove('hidden');
+    } catch (err) {
+        showToast(err.message, 'error');
+    }
+}
+
+async function registerActivity(id) {
+    try {
+        await api(`/api/activities/${id}/register`, { method: 'POST' });
+        showToast('报名成功！', 'success');
+        loadPublicActivities();
+    } catch (err) {
+        showToast(err.message, 'error');
+    }
+}
+
+async function cancelReg(id) {
+    if (!confirm('确定要取消该活动的报名吗？')) return;
+    try {
+        await api(`/api/activities/${id}/register`, { method: 'DELETE' });
+        showToast('已取消报名', 'success');
+        if (state.currentTab === 'student') loadStudentCenter();
+        else loadPublicActivities();
+    } catch (err) {
+        showToast(err.message, 'error');
+    }
+}
+
+async function submitReview(e, activityId) {
+    e.preventDefault();
+    try {
+        await api(`/api/activities/${activityId}/reviews`, {
+            method: 'POST',
+            body: JSON.stringify({
+                rating: Number(document.getElementById('rvRating').value),
+                comment: document.getElementById('rvComment').value,
+            }),
+        });
+        showToast('评价提交成功！', 'success');
+        openActivityDetail(activityId);
+    } catch (err) {
+        showToast(err.message, 'error');
+    }
+}
+
+// ==================== Student Center & Geofence Check-in ====================
+async function loadStudentCenter() {
+    try {
+        const res = await api('/api/student/registrations');
+        const regs = res.registrations || [];
+        const notices = res.notices || [];
+
+        document.getElementById('studentRegList').innerHTML = regs.length ? regs.map(r => `
+            <div class="item-row">
+                <div>
+                    <strong>${escapeHtml(r.activityTitle)}</strong>
+                    <div class="muted">地点：${escapeHtml(r.locationName)} · 围栏 ${r.fenceRadiusMeters}m</div>
+                    <div class="muted">报名状态：${r.status === 'REGISTERED' ? '已报名' : '已取消'} | 签到状态：${r.checkedIn ? `已签到（距中心 ${r.checkinDistanceMeters}m，${fmtTime(r.checkinTime)}）` : '未签到'}</div>
+                </div>
+                <div class="btn-row">
+                    <button class="btn small" onclick="openActivityDetail(${r.activityId})">详情/评价</button>
+                    ${r.status === 'REGISTERED' && !r.checkedIn && r.checkinOpen
+                        ? `<button class="btn success small" onclick="openCheckinModal(${r.activityId}, '${escapeHtml(r.activityTitle)}', ${r.fenceLat}, ${r.fenceLng}, ${r.fenceRadiusMeters})">去签到</button>` : ''}
+                    ${r.status === 'REGISTERED' && !r.checkedIn
+                        ? `<button class="btn small danger-outline" onclick="cancelReg(${r.activityId})">取消报名</button>` : ''}
+                </div>
+            </div>
+        `).join('') : '<div class="muted">您还没有报名任何活动。</div>';
+
+        document.getElementById('studentNoticeList').innerHTML = notices.length ? notices.map(n => `
+            <div class="item-row">
+                <div>
+                    <div class="badge">${escapeHtml(n.activityTitle)}</div>
+                    <div style="font-weight:700;margin-top:4px;">${escapeHtml(n.title)}</div>
+                    <div class="muted">${escapeHtml(n.content)}</div>
+                    <div class="muted" style="font-size:11px;margin-top:4px;">${fmtTime(n.createdAt)}</div>
+                </div>
+            </div>
+        `).join('') : '<div class="muted">暂无活动通知。</div>';
+    } catch (err) {
+        showToast(err.message, 'error');
+    }
+}
+
+function openCheckinModal(activityId, title, fenceLat, fenceLng, fenceRadius) {
+    state.checkinTarget = { activityId, title, fenceLat, fenceLng, fenceRadius };
+    document.getElementById('ciActivityId').value = activityId;
+    document.getElementById('checkinModalTitle').textContent = `现场电子围栏签到 - ${title}`;
+    document.getElementById('ciFenceBanner').innerHTML =
+        `电子围栏中心：<code>(${fenceLat.toFixed(6)}, ${fenceLng.toFixed(6)})</code>，允许半径：<strong>${fenceRadius} 米</strong>。后端将采用 Haversine 算法严格校验。`;
+    document.getElementById('ciCode').value = '';
+    simulateInsideFence();
+    document.getElementById('checkinModal').classList.remove('hidden');
+}
+
+function simulateInsideFence() {
+    if (!state.checkinTarget) return;
+    document.getElementById('ciLat').value = (state.checkinTarget.fenceLat + 0.00015).toFixed(6);
+    document.getElementById('ciLng').value = (state.checkinTarget.fenceLng + 0.00012).toFixed(6);
+    redrawCheckinFenceMap();
+}
+
+function simulateOutsideFence() {
+    if (!state.checkinTarget) return;
+    document.getElementById('ciLat').value = (state.checkinTarget.fenceLat + 0.0020).toFixed(6);
+    document.getElementById('ciLng').value = (state.checkinTarget.fenceLng + 0.0020).toFixed(6);
+    redrawCheckinFenceMap();
+}
+
+function useBrowserGeolocation() {
+    if (!navigator.geolocation) {
+        showToast('当前浏览器不支持地理定位 API', 'error');
+        return;
+    }
+    navigator.geolocation.getCurrentPosition(pos => {
+        document.getElementById('ciLat').value = pos.coords.latitude.toFixed(6);
+        document.getElementById('ciLng').value = pos.coords.longitude.toFixed(6);
+        redrawCheckinFenceMap();
+        showToast('已获取浏览器定位坐标', 'success');
+    }, () => {
+        showToast('定位权限被拒绝或获取失败，可在地图上点击模拟坐标', 'error');
+    });
+}
+
+async function submitCheckIn(e) {
+    e.preventDefault();
+    const id = document.getElementById('ciActivityId').value;
+    try {
+        const res = await api(`/api/activities/${id}/checkin`, {
+            method: 'POST',
+            body: JSON.stringify({
+                code: document.getElementById('ciCode').value.trim(),
+                lat: Number(document.getElementById('ciLat').value),
+                lng: Number(document.getElementById('ciLng').value),
+            }),
+        });
+        closeModal('checkinModal');
+        showToast(`签到成功！距中心 ${res.data.distanceMeters} 米（围栏内校验通过）`, 'success');
+        if (state.currentTab === 'student') loadStudentCenter();
+        else loadPublicActivities();
+    } catch (err) {
+        showToast(err.message, 'error');
+    }
+}
+
+// ==================== Organizer Workspace ====================
+async function loadOrganizerWorkspace() {
+    const container = document.getElementById('organizerActivityList');
+    try {
+        const res = await api('/api/activities/mine');
+        const list = res.data || [];
+        if (!list.length) {
+            container.innerHTML = '<div class="panel muted">您尚未创建任何活动，点击右上角“发布新活动”开始！</div>';
+            return;
+        }
+        container.innerHTML = list.map(a => `
+            <div class="panel">
+                <div style="display:flex;justify-content:space-between;align-items:flex-start;gap:12px;flex-wrap:wrap;">
+                    <div>
+                        <div class="meta-row" style="margin-bottom:6px;">
+                            <span class="badge ${statusBadgeClass(a.status)}">${statusLabel(a.status)}</span>
+                            <span class="badge">${escapeHtml(a.categoryName)}</span>
+                            <span class="badge">报名 ${a.registeredCount}/${a.maxCapacity}</span>
+                            <span class="badge">围栏 ${a.fenceRadiusMeters}m</span>
+                            ${a.checkinOpen ? `<span class="badge checkin-open">签到码: ${escapeHtml(a.checkinCode)} (至 ${fmtTime(a.checkinCodeExpiresAt)})</span>` : ''}
+                        </div>
+                        <h3 style="margin:0 0 6px;">${escapeHtml(a.title)}</h3>
+                        <div class="muted">地点：${escapeHtml(a.locationName)} | 时间：${fmtTime(a.eventStartTime)} ~ ${fmtTime(a.eventEndTime)}</div>
+                        ${a.reviewRemark ? `<div class="muted">审核备注：${escapeHtml(a.reviewRemark)}</div>` : ''}
+                    </div>
+                    <div class="btn-row">
+                        <button class="btn small" onclick="viewRoster(${a.id}, '${escapeHtml(a.title)}')">报名名单</button>
+                        <button class="btn small" onclick="viewStats(${a.id})">统计与评价</button>
+                        <button class="btn small" onclick="promptNotice(${a.id})">发布通知</button>
+                        ${a.status === 'APPROVED' ? (a.checkinOpen
+                            ? `<button class="btn small primary" onclick="openCheckInPrompt(${a.id})">刷新签到码</button>
+                               <button class="btn small danger-outline" onclick="closeCheckIn(${a.id})">关闭签到</button>`
+                            : `<button class="btn small success" onclick="openCheckInPrompt(${a.id})">开启现场签到</button>`) : ''}
+                    </div>
+                </div>
+            </div>
+        `).join('');
+    } catch (err) {
+        container.innerHTML = `<div class="panel muted">${escapeHtml(err.message)}</div>`;
+    }
+}
+
+function openCreateActivityModal() {
+    const sel = document.getElementById('caCategory');
+    sel.innerHTML = state.categories.map(c => `<option value="${c.id}">${escapeHtml(c.name)}</option>`).join('');
+    const now = new Date();
+    const toLocalInput = (d) => new Date(d.getTime() - d.getTimezoneOffset() * 60000).toISOString().slice(0, 16);
+    document.getElementById('caRegStart').value = toLocalInput(now);
+    document.getElementById('caRegEnd').value = toLocalInput(new Date(now.getTime() + 3 * 86400000));
+    document.getElementById('caEventStart').value = toLocalInput(new Date(now.getTime() + 4 * 86400000));
+    document.getElementById('caEventEnd').value = toLocalInput(new Date(now.getTime() + 4 * 86400000 + 7200000));
+    document.getElementById('caPosterUrl').value = '';
+    document.getElementById('caPosterPreview').textContent = '暂未上传海报';
+    document.getElementById('createActivityModal').classList.remove('hidden');
+    redrawCreateFenceMap();
+}
+
+async function uploadPosterFile() {
+    const input = document.getElementById('caPosterFile');
+    if (!input.files.length) return;
+    const fd = new FormData();
+    fd.append('file', input.files[0]);
+    try {
+        const res = await api('/api/posters/upload', { method: 'POST', body: fd });
+        document.getElementById('caPosterUrl').value = res.posterUrl;
+        document.getElementById('caPosterPreview').innerHTML = `<img src="${escapeHtml(res.posterUrl)}" />`;
+        showToast('海报上传并通过魔数安全校验！', 'success');
+    } catch (err) {
+        input.value = '';
+        showToast(err.message, 'error');
+    }
+}
+
+async function submitCreateActivity(e) {
+    e.preventDefault();
+    try {
+        await api('/api/activities', {
+            method: 'POST',
+            body: JSON.stringify({
+                title: document.getElementById('caTitle').value,
+                categoryId: Number(document.getElementById('caCategory').value),
+                description: document.getElementById('caDesc').value,
+                locationName: document.getElementById('caLocation').value,
+                fenceLat: Number(document.getElementById('caLat').value),
+                fenceLng: Number(document.getElementById('caLng').value),
+                fenceRadiusMeters: Number(document.getElementById('caRadius').value),
+                regStartTime: document.getElementById('caRegStart').value + ':00',
+                regEndTime: document.getElementById('caRegEnd').value + ':00',
+                eventStartTime: document.getElementById('caEventStart').value + ':00',
+                eventEndTime: document.getElementById('caEventEnd').value + ':00',
+                maxCapacity: Number(document.getElementById('caCapacity').value),
+                posterUrl: document.getElementById('caPosterUrl').value || null,
+            }),
+        });
+        closeModal('createActivityModal');
+        showToast('活动已提交管理员审核！', 'success');
+        loadOrganizerWorkspace();
+    } catch (err) {
+        showToast(err.message, 'error');
+    }
+}
+
+async function openCheckInPrompt(activityId) {
+    const ttlStr = prompt('请输入签到码有效期（分钟，默认 15 分钟）：', '15');
+    if (ttlStr === null) return;
+    try {
+        const res = await api(`/api/activities/${activityId}/checkin/open`, {
+            method: 'POST',
+            body: JSON.stringify({ ttlMinutes: Number(ttlStr) || 15 }),
+        });
+        showToast(`签到已开启！动态签到码：${res.data.checkinCode}`, 'success');
+        loadOrganizerWorkspace();
+    } catch (err) {
+        showToast(err.message, 'error');
+    }
+}
+
+async function closeCheckIn(activityId) {
+    try {
+        await api(`/api/activities/${activityId}/checkin/close`, { method: 'POST' });
+        showToast('现场签到已关闭');
+        loadOrganizerWorkspace();
+    } catch (err) {
+        showToast(err.message, 'error');
+    }
+}
+
+async function promptNotice(activityId) {
+    const title = prompt('通知标题：');
+    if (!title) return;
+    const content = prompt('通知内容：');
+    if (!content) return;
+    try {
+        await api(`/api/activities/${activityId}/notices`, {
+            method: 'POST',
+            body: JSON.stringify({ title, content }),
+        });
+        showToast('活动通知已发布给已报名学生！', 'success');
+    } catch (err) {
+        showToast(err.message, 'error');
+    }
+}
+
+async function viewRoster(activityId, title) {
+    try {
+        const res = await api(`/api/activities/${activityId}/roster`);
+        const rows = res.data || [];
+        document.getElementById('detailModalTitle').textContent = `报名与签到名单 - ${title}`;
+        document.getElementById('detailModalBody').innerHTML = rows.length ? `
+            <table>
+                <thead><tr><th>姓名</th><th>学号</th><th>学院</th><th>报名状态</th><th>签到状态</th><th>围栏距离</th></tr></thead>
+                <tbody>
+                    ${rows.map(r => `<tr>
+                        <td>${escapeHtml(r.fullName)} (${escapeHtml(r.username)})</td>
+                        <td>${escapeHtml(r.studentNo)}</td>
+                        <td>${escapeHtml(r.department)}</td>
+                        <td>${r.status === 'REGISTERED' ? '已报名' : '已取消'}</td>
+                        <td>${r.checkedIn ? '已签到 ' + fmtTime(r.checkinTime) : '未签到'}</td>
+                        <td>${r.checkinDistanceMeters != null ? r.checkinDistanceMeters + ' m' : '-'}</td>
+                    </tr>`).join('')}
+                </tbody>
+            </table>
+        ` : '<div class="muted">暂无报名记录。</div>';
+        document.getElementById('detailModal').classList.remove('hidden');
+    } catch (err) {
+        showToast(err.message, 'error');
+    }
+}
+
+async function viewStats(activityId) {
+    try {
+        const res = await api(`/api/activities/${activityId}/stats`);
+        const s = res.data;
+        document.getElementById('detailModalTitle').textContent = `活动数据统计 - ${s.title}`;
+        document.getElementById('detailModalBody').innerHTML = `
+            <div class="kpi-grid">
+                <div class="kpi-card"><div class="kpi-label">报名人数 / 上限</div><div class="kpi-value">${s.registeredCount} / ${s.maxCapacity}</div></div>
+                <div class="kpi-card"><div class="kpi-label">实际签到人数</div><div class="kpi-value">${s.checkedInCount}</div></div>
+                <div class="kpi-card"><div class="kpi-label">现场到场率</div><div class="kpi-value">${s.attendanceRate}%</div></div>
+                <div class="kpi-card"><div class="kpi-label">平均评分</div><div class="kpi-value">${s.averageRating} ★</div></div>
+            </div>
+            <h4>学生评价 (${s.reviewCount})</h4>
+            ${(s.reviews || []).length ? s.reviews.map(r => `
+                <div class="item-row">
+                    <div><strong>${escapeHtml(r.studentName)}</strong> · ${'★'.repeat(r.rating)}<div class="muted">${escapeHtml(r.comment)}</div></div>
+                    <span class="muted">${fmtTime(r.createdAt)}</span>
+                </div>`).join('') : '<div class="muted">暂无学生评价</div>'}
+        `;
+        document.getElementById('detailModal').classList.remove('hidden');
+    } catch (err) {
+        showToast(err.message, 'error');
+    }
+}
+
+// ==================== Admin Dashboard ====================
+function switchAdminSubtab(name, btn) {
+    document.querySelectorAll('.subtab').forEach(b => b.classList.remove('active'));
+    btn.classList.add('active');
+    ['activities', 'users', 'categories', 'audit'].forEach(k => {
+        document.getElementById('admin-sub-' + k).classList.toggle('hidden', k !== name);
+    });
+}
+
+async function loadAdminDashboard() {
+    try {
+        const [statsRes, actRes, userRes, catRes, auditRes] = await Promise.all([
+            api('/api/admin/stats'),
+            api('/api/admin/activities'),
+            api('/api/admin/users'),
+            api('/api/admin/categories'),
+            api('/api/admin/audit-logs'),
+        ]);
+
+        const st = statsRes.data;
+        document.getElementById('adminStatsCards').innerHTML = `
+            <div class="kpi-card"><div class="kpi-label">全校活动总数</div><div class="kpi-value">${st.totalActivities}</div></div>
+            <div class="kpi-card"><div class="kpi-label">系统注册用户</div><div class="kpi-value">${st.totalUsers}</div></div>
+            <div class="kpi-card"><div class="kpi-label">累计有效报名</div><div class="kpi-value">${st.totalRegistrations}</div></div>
+            <div class="kpi-card"><div class="kpi-label">累计现场签到</div><div class="kpi-value">${st.totalCheckins}</div></div>
+            <div class="kpi-card"><div class="kpi-label">全校平均到场率</div><div class="kpi-value">${st.overallAttendanceRate}%</div></div>
+        `;
+
+        const acts = actRes.data || [];
+        document.getElementById('admin-sub-activities').innerHTML = `
+            <h3>活动审核与合规下架管理</h3>
+            <table>
+                <thead><tr><th>ID</th><th>活动名称</th><th>组织者</th><th>状态</th><th>报名/上限</th><th>操作</th></tr></thead>
+                <tbody>
+                    ${acts.map(a => `<tr>
+                        <td>#${a.id}</td>
+                        <td><strong>${escapeHtml(a.title)}</strong><div class="muted">${escapeHtml(a.locationName)}</div></td>
+                        <td>${escapeHtml(a.organizerName)}</td>
+                        <td><span class="badge ${statusBadgeClass(a.status)}">${statusLabel(a.status)}</span></td>
+                        <td>${a.registeredCount} / ${a.maxCapacity}</td>
+                        <td class="btn-row">
+                            ${a.status === 'PENDING_APPROVAL' ? `
+                                <button class="btn success small" onclick="adminReviewActivity(${a.id}, 'APPROVED')">通过</button>
+                                <button class="btn danger small" onclick="adminReviewActivity(${a.id}, 'REJECTED')">驳回</button>` : ''}
+                            ${a.status === 'APPROVED' ? `<button class="btn danger-outline small" onclick="adminReviewActivity(${a.id}, 'TAKEDOWN')">违规下架</button>` : ''}
+                            <button class="btn small" onclick="viewStats(${a.id})">统计</button>
+                        </td>
+                    </tr>`).join('')}
+                </tbody>
+            </table>
+        `;
+
+        const users = (userRes.data || []).filter(u => !u.username.startsWith('load'));
+        document.getElementById('admin-sub-users').innerHTML = `
+            <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px;">
+                <h3 style="margin:0;">核心账号管理（已折叠 50 个 load01~load50 压测账号）</h3>
+                <button class="btn primary small" onclick="adminCreateUserPrompt()">+ 新建组织者/学生账号</button>
+            </div>
+            <table>
+                <thead><tr><th>用户名</th><th>姓名</th><th>学院</th><th>角色</th><th>状态</th><th>操作</th></tr></thead>
+                <tbody>
+                    ${users.map(u => `<tr>
+                        <td>${escapeHtml(u.username)}</td>
+                        <td>${escapeHtml(u.fullName)}</td>
+                        <td>${escapeHtml(u.department || '-')}</td>
+                        <td><span class="badge">${u.role}</span></td>
+                        <td>${u.enabled ? '<span class="badge approved">正常</span>' : '<span class="badge rejected">禁用</span>'}</td>
+                        <td><button class="btn small" onclick="adminToggleUser(${u.id}, ${!u.enabled})">${u.enabled ? '禁用' : '启用'}</button></td>
+                    </tr>`).join('')}
+                </tbody>
+            </table>
+        `;
+
+        const cats = catRes.data || [];
+        document.getElementById('admin-sub-categories').innerHTML = `
+            <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px;">
+                <h3 style="margin:0;">活动分类管理</h3>
+                <button class="btn primary small" onclick="adminCreateCategoryPrompt()">+ 新增分类</button>
+            </div>
+            <table>
+                <thead><tr><th>ID</th><th>分类名称</th><th>说明</th><th>状态</th><th>操作</th></tr></thead>
+                <tbody>
+                    ${cats.map(c => `<tr>
+                        <td>${c.id}</td>
+                        <td><strong>${escapeHtml(c.name)}</strong></td>
+                        <td>${escapeHtml(c.description || '')}</td>
+                        <td>${c.enabled ? '<span class="badge approved">启用</span>' : '<span class="badge rejected">停用</span>'}</td>
+                        <td><button class="btn small" onclick="adminToggleCategory(${c.id}, ${!c.enabled})">${c.enabled ? '停用' : '启用'}</button></td>
+                    </tr>`).join('')}
+                </tbody>
+            </table>
+        `;
+
+        const logs = auditRes.data || [];
+        document.getElementById('admin-sub-audit').innerHTML = `
+            <h3>安全与异常行为审计日志（最近 100 条）</h3>
+            <table>
+                <thead><tr><th>时间</th><th>级别</th><th>事件类型</th><th>用户 / 角色</th><th>目标接口</th><th>详细信息</th></tr></thead>
+                <tbody>
+                    ${logs.map(l => `<tr>
+                        <td>${fmtTime(l.createdAt)}</td>
+                        <td class="severity-${l.severity}">${l.severity}</td>
+                        <td><code>${escapeHtml(l.eventType)}</code></td>
+                        <td>${escapeHtml(l.username)} (${escapeHtml(l.userRole)})</td>
+                        <td><code>${escapeHtml(l.targetResource)}</code></td>
+                        <td>${escapeHtml(l.detail)}</td>
+                    </tr>`).join('')}
+                </tbody>
+            </table>
+        `;
+    } catch (err) {
+        showToast(err.message, 'error');
+    }
+}
+
+async function adminReviewActivity(id, status) {
+    const remark = prompt(`请输入操作备注（状态变更 -> ${status}）：`, status === 'APPROVED' ? '审核通过' : '不符合规范');
+    if (remark === null) return;
+    try {
+        await api(`/api/admin/activities/${id}/status`, {
+            method: 'POST',
+            body: JSON.stringify({ status, remark }),
+        });
+        showToast('活动审核状态已更新', 'success');
+        loadAdminDashboard();
+    } catch (err) {
+        showToast(err.message, 'error');
+    }
+}
+
+async function adminToggleUser(id, enabled) {
+    try {
+        await api(`/api/admin/users/${id}`, {
+            method: 'PUT',
+            body: JSON.stringify({ enabled }),
+        });
+        showToast('账号状态已更新', 'success');
+        loadAdminDashboard();
+    } catch (err) {
+        showToast(err.message, 'error');
+    }
+}
+
+async function adminCreateUserPrompt() {
+    const username = prompt('用户名（至少3位）：');
+    if (!username) return;
+    const password = prompt('初始密码（至少6位）：', '123456');
+    if (!password) return;
+    const fullName = prompt('姓名/组织名：');
+    if (!fullName) return;
+    const role = (prompt('角色（STUDENT / ORGANIZER / ADMIN）：', 'ORGANIZER') || 'ORGANIZER').toUpperCase();
+    try {
+        await api('/api/admin/users', {
+            method: 'POST',
+            body: JSON.stringify({ username, password, fullName, role, department: '校内单位' }),
+        });
+        showToast('新账号创建成功', 'success');
+        loadAdminDashboard();
+    } catch (err) {
+        showToast(err.message, 'error');
+    }
+}
+
+async function adminCreateCategoryPrompt() {
+    const name = prompt('新分类名称：');
+    if (!name) return;
+    const description = prompt('分类描述：', '');
+    try {
+        await api('/api/admin/categories', {
+            method: 'POST',
+            body: JSON.stringify({ name, description }),
+        });
+        showToast('分类已创建', 'success');
+        await loadCategories();
+        loadAdminDashboard();
+    } catch (err) {
+        showToast(err.message, 'error');
+    }
+}
+
+async function adminToggleCategory(id, enabled) {
+    try {
+        await api(`/api/admin/categories/${id}`, {
+            method: 'PUT',
+            body: JSON.stringify({ enabled }),
+        });
+        await loadCategories();
+        loadAdminDashboard();
+    } catch (err) {
+        showToast(err.message, 'error');
+    }
+}
+
+// ==================== Live Verification Lab ====================
+async function runLiveConcurrencyLab() {
+    const btn = document.getElementById('btnRunLabConcurrency');
+    const out = document.getElementById('labConcurrencyResult');
+    const capacity = Number(document.getElementById('labCapacity').value) || 10;
+    const concurrency = Number(document.getElementById('labConcurrency').value) || 40;
+    btn.disabled = true;
+    btn.textContent = '并发压测执行中...';
+    out.innerHTML = '<div class="muted">正在启动真实并发线程池对 V1（无锁基线）与 V2（原子条件更新）进行对照压测...</div>';
+    try {
+        const res = await api('/api/lab/run-concurrency-demo', {
+            method: 'POST',
+            body: JSON.stringify({ capacity, concurrency }),
+        });
+        const v1 = res.v1Unsafe;
+        const v2 = res.v2Safe;
+        out.innerHTML = `
+            <div class="lab-compare">
+                <div class="lab-box fail">
+                    <h4 style="margin-top:0;color:#b91c1c;">V1 无锁基线（验证失败 · 复现超卖）</h4>
+                    <div>名额上限：<strong>${v1.expectedMaxCapacity}</strong> | 并发请求：<strong>${res.concurrency}</strong></div>
+                    <div>实际落库报名数：<strong style="font-size:20px;color:#b91c1c;">${v1.actualDbRegistered}</strong></div>
+                    <div>超卖人数：<strong style="color:#b91c1c;">+${v1.oversoldCount} 人（数据完整性被破坏！）</strong></div>
+                    <div>耗时：${v1.elapsedMs} ms</div>
+                </div>
+                <div class="lab-box pass">
+                    <h4 style="margin-top:0;color:#15803d;">V2 原子条件更新 + 唯一索引（验证成功 · 零超卖）</h4>
+                    <div>名额上限：<strong>${v2.expectedMaxCapacity}</strong> | 并发请求：<strong>${res.concurrency}</strong></div>
+                    <div>实际落库报名数：<strong style="font-size:20px;color:#15803d;">${v2.actualDbRegistered}</strong></div>
+                    <div>超卖人数：<strong style="color:#15803d;">${v2.oversoldCount} 人（严格满足上限，拦截 ${v2.rejectedResponses} 次超额请求）</strong></div>
+                    <div>耗时：${v2.elapsedMs} ms</div>
+                </div>
+            </div>
+        `;
+        showToast('实机并发对照实验完成，结果已写入审计日志！', 'success');
+    } catch (err) {
+        out.innerHTML = `<div class="muted" style="color:#b91c1c;">${escapeHtml(err.message)}</div>`;
+    } finally {
+        btn.disabled = false;
+        btn.textContent = '运行实机对照实验';
+    }
+}
+
+// ==================== Interactive Campus Geofence Canvas ====================
+function haversineMeters(lat1, lng1, lat2, lng2) {
+    const R = 6371000;
+    const toRad = d => d * Math.PI / 180;
+    const dLat = toRad(lat2 - lat1);
+    const dLng = toRad(lng2 - lng1);
+    const a = Math.sin(dLat / 2) ** 2 + Math.cos(toRad(lat1)) * Math.cos(toRad(lat2)) * Math.sin(dLng / 2) ** 2;
+    return R * 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
+}
+
+function latLngToXY(lat, lng, w, h) {
+    const x = ((lng - MAP_BOUNDS.minLng) / (MAP_BOUNDS.maxLng - MAP_BOUNDS.minLng)) * w;
+    const y = (1 - (lat - MAP_BOUNDS.minLat) / (MAP_BOUNDS.maxLat - MAP_BOUNDS.minLat)) * h;
+    return { x, y };
+}
+
+function xyToLatLng(x, y, w, h) {
+    const lng = MAP_BOUNDS.minLng + (x / w) * (MAP_BOUNDS.maxLng - MAP_BOUNDS.minLng);
+    const lat = MAP_BOUNDS.minLat + (1 - y / h) * (MAP_BOUNDS.maxLat - MAP_BOUNDS.minLat);
+    return { lat, lng };
+}
+
+function metersToPixels(meters, w) {
+    const totalWidthMeters = haversineMeters(31.2304, MAP_BOUNDS.minLng, 31.2304, MAP_BOUNDS.maxLng);
+    return (meters / totalWidthMeters) * w;
+}
+
+function drawBaseCampusMap(ctx, w, h) {
+    ctx.clearRect(0, 0, w, h);
+    ctx.fillStyle = '#eff6ff';
+    ctx.fillRect(0, 0, w, h);
+
+    // Grid lines
+    ctx.strokeStyle = '#dbeafe';
+    ctx.lineWidth = 1;
+    for (let i = 1; i < 8; i++) {
+        ctx.beginPath(); ctx.moveTo((w / 8) * i, 0); ctx.lineTo((w / 8) * i, h); ctx.stroke();
+    }
+    for (let j = 1; j < 4; j++) {
+        ctx.beginPath(); ctx.moveTo(0, (h / 4) * j); ctx.lineTo(w, (h / 4) * j); ctx.stroke();
+    }
+
+    // Campus Landmarks
+    ctx.font = '11px sans-serif';
+    LANDMARKS.forEach(lm => {
+        const pt = latLngToXY(lm.lat, lm.lng, w, h);
+        ctx.fillStyle = '#64748b';
+        ctx.fillRect(pt.x - 4, pt.y - 4, 8, 8);
+        ctx.fillStyle = '#334155';
+        ctx.fillText(lm.name, pt.x + 7, pt.y + 4);
+    });
+}
+
+function redrawCreateFenceMap() {
+    const canvas = document.getElementById('createFenceCanvas');
+    if (!canvas) return;
+    const ctx = canvas.getContext('2d');
+    const w = canvas.width, h = canvas.height;
+    drawBaseCampusMap(ctx, w, h);
+
+    const lat = Number(document.getElementById('caLat').value) || 31.2304;
+    const lng = Number(document.getElementById('caLng').value) || 121.4737;
+    const radius = Number(document.getElementById('caRadius').value) || 100;
+    const pt = latLngToXY(lat, lng, w, h);
+    const rPx = metersToPixels(radius, w);
+
+    ctx.beginPath();
+    ctx.arc(pt.x, pt.y, rPx, 0, Math.PI * 2);
+    ctx.fillStyle = 'rgba(37, 99, 235, 0.18)';
+    ctx.fill();
+    ctx.strokeStyle = '#2563eb';
+    ctx.lineWidth = 2;
+    ctx.stroke();
+
+    ctx.beginPath();
+    ctx.arc(pt.x, pt.y, 5, 0, Math.PI * 2);
+    ctx.fillStyle = '#1d4ed8';
+    ctx.fill();
+}
+
+function redrawCheckinFenceMap() {
+    const canvas = document.getElementById('checkinFenceCanvas');
+    if (!canvas || !state.checkinTarget) return;
+    const ctx = canvas.getContext('2d');
+    const w = canvas.width, h = canvas.height;
+    drawBaseCampusMap(ctx, w, h);
+
+    const { fenceLat, fenceLng, fenceRadius } = state.checkinTarget;
+    const center = latLngToXY(fenceLat, fenceLng, w, h);
+    const rPx = metersToPixels(fenceRadius, w);
+
+    // Geofence circle
+    ctx.beginPath();
+    ctx.arc(center.x, center.y, rPx, 0, Math.PI * 2);
+    ctx.fillStyle = 'rgba(22, 163, 74, 0.18)';
+    ctx.fill();
+    ctx.strokeStyle = '#16a34a';
+    ctx.lineWidth = 2;
+    ctx.stroke();
+
+    // User location pin
+    const uLat = Number(document.getElementById('ciLat').value);
+    const uLng = Number(document.getElementById('ciLng').value);
+    if (!Number.isNaN(uLat) && !Number.isNaN(uLng)) {
+        const uPt = latLngToXY(uLat, uLng, w, h);
+        const dist = haversineMeters(uLat, uLng, fenceLat, fenceLng);
+        const inside = dist <= fenceRadius;
+
+        ctx.beginPath();
+        ctx.moveTo(center.x, center.y);
+        ctx.lineTo(uPt.x, uPt.y);
+        ctx.strokeStyle = inside ? '#16a34a' : '#dc2626';
+        ctx.setLineDash([4, 4]);
+        ctx.stroke();
+        ctx.setLineDash([]);
+
+        ctx.beginPath();
+        ctx.arc(uPt.x, uPt.y, 6, 0, Math.PI * 2);
+        ctx.fillStyle = inside ? '#16a34a' : '#dc2626';
+        ctx.fill();
+
+        const preview = document.getElementById('ciDistancePreview');
+        preview.className = `distance-preview ${inside ? 'ok' : 'bad'}`;
+        preview.textContent = inside
+            ? `前端预估距离：${dist.toFixed(1)} 米 ≤ ${fenceRadius} 米（位于电子围栏内，提交后由后端二次校验）`
+            : `前端预估距离：${dist.toFixed(1)} 米 > ${fenceRadius} 米（已超出电子围栏，后端将强制拦截！）`;
+    }
+}
+
+function bindCanvasEvents() {
+    const createCanvas = document.getElementById('createFenceCanvas');
+    createCanvas.addEventListener('click', (e) => {
+        const rect = createCanvas.getBoundingClientRect();
+        const x = (e.clientX - rect.left) * (createCanvas.width / rect.width);
+        const y = (e.clientY - rect.top) * (createCanvas.height / rect.height);
+        const { lat, lng } = xyToLatLng(x, y, createCanvas.width, createCanvas.height);
+        document.getElementById('caLat').value = lat.toFixed(6);
+        document.getElementById('caLng').value = lng.toFixed(6);
+        redrawCreateFenceMap();
+    });
+
+    const checkinCanvas = document.getElementById('checkinFenceCanvas');
+    checkinCanvas.addEventListener('click', (e) => {
+        const rect = checkinCanvas.getBoundingClientRect();
+        const x = (e.clientX - rect.left) * (checkinCanvas.width / rect.width);
+        const y = (e.clientY - rect.top) * (checkinCanvas.height / rect.height);
+        const { lat, lng } = xyToLatLng(x, y, checkinCanvas.width, checkinCanvas.height);
+        document.getElementById('ciLat').value = lat.toFixed(6);
+        document.getElementById('ciLng').value = lng.toFixed(6);
+        redrawCheckinFenceMap();
+    });
+}
+
+function statusBadgeClass(s) {
+    return { APPROVED: 'approved', PENDING_APPROVAL: 'pending', REJECTED: 'rejected', TAKEDOWN: 'takedown' }[s] || '';
+}
+
+function statusLabel(s) {
+    return { APPROVED: '已通过', PENDING_APPROVAL: '待审核', REJECTED: '已驳回', TAKEDOWN: '已下架' }[s] || s;
+}

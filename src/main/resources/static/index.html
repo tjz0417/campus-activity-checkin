@@ -1,0 +1,261 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>校园活动报名与签到管理系统</title>
+    <link rel="stylesheet" href="/css/styles.css" />
+</head>
+<body>
+<header class="topbar">
+    <div class="brand" onclick="switchTab('discover')">
+        <span class="brand-badge">CAM</span>
+        <div>
+            <div class="brand-title">校园活动报名与签到管理系统</div>
+            <div class="brand-sub">电子围栏 · 高并发防超卖 · 全链路安全审计</div>
+        </div>
+    </div>
+    <nav class="nav-links" id="navLinks"></nav>
+    <div class="user-box" id="userBox"></div>
+</header>
+
+<main class="container">
+    <div id="toast" class="toast hidden"></div>
+
+    <!-- 1. Discover Activities -->
+    <section id="tab-discover" class="tab-panel">
+        <div class="hero-bar">
+            <div>
+                <h1>校园活动广场</h1>
+                <p>浏览全校审核通过的讲座、竞赛与文体活动，在线报名并完成现场电子围栏签到。</p>
+            </div>
+            <div class="filter-bar">
+                <input id="searchKeyword" type="text" placeholder="搜索活动名称、地点或简介..." />
+                <select id="filterCategory">
+                    <option value="">全部分类</option>
+                </select>
+                <select id="filterTime">
+                    <option value="ALL">全部时间</option>
+                    <option value="ENROLLING">正在报名</option>
+                    <option value="UPCOMING">即将开始</option>
+                    <option value="ONGOING">进行中</option>
+                    <option value="ENDED">已结束</option>
+                </select>
+                <button class="btn primary" onclick="loadPublicActivities()">查询</button>
+            </div>
+        </div>
+        <div id="activityGrid" class="card-grid"></div>
+    </section>
+
+    <!-- 2. Student Personal Center -->
+    <section id="tab-student" class="tab-panel hidden">
+        <div class="section-header">
+            <h2>我的报名与签到记录</h2>
+            <button class="btn" onclick="loadStudentCenter()">刷新</button>
+        </div>
+        <div class="split-2-1">
+            <div class="panel">
+                <h3>已报名活动</h3>
+                <div id="studentRegList"></div>
+            </div>
+            <div class="panel">
+                <h3>活动通知收件箱</h3>
+                <div id="studentNoticeList"></div>
+            </div>
+        </div>
+    </section>
+
+    <!-- 3. Organizer Workspace -->
+    <section id="tab-organizer" class="tab-panel hidden">
+        <div class="section-header">
+            <h2>活动组织者工作台</h2>
+            <button class="btn primary" onclick="openCreateActivityModal()">+ 发布新活动</button>
+        </div>
+        <div id="organizerActivityList" class="stack"></div>
+    </section>
+
+    <!-- 4. Admin Dashboard -->
+    <section id="tab-admin" class="tab-panel hidden">
+        <div class="section-header">
+            <h2>系统管理员控制台</h2>
+            <button class="btn" onclick="loadAdminDashboard()">刷新全部数据</button>
+        </div>
+
+        <div id="adminStatsCards" class="kpi-grid"></div>
+
+        <div class="subtabs">
+            <button class="subtab active" onclick="switchAdminSubtab('activities', this)">活动审核与下架</button>
+            <button class="subtab" onclick="switchAdminSubtab('users', this)">账号权限管理</button>
+            <button class="subtab" onclick="switchAdminSubtab('categories', this)">活动分类管理</button>
+            <button class="subtab" onclick="switchAdminSubtab('audit', this)">安全与异常审计日志</button>
+        </div>
+
+        <div id="admin-sub-activities" class="panel"></div>
+        <div id="admin-sub-users" class="panel hidden"></div>
+        <div id="admin-sub-categories" class="panel hidden"></div>
+        <div id="admin-sub-audit" class="panel hidden"></div>
+    </section>
+
+    <!-- 5. Verification Lab -->
+    <section id="tab-lab" class="tab-panel hidden">
+        <div class="section-header">
+            <h2>高并发与电子围栏验证实验台（失败 → 修复 → 成功）</h2>
+        </div>
+
+        <div class="panel">
+            <h3>实验 1：高并发抢票防超卖对照实验（V1 无锁 vs V2 原子条件更新）</h3>
+            <p class="muted">使用系统内置的真实压测学生账号（<code>load01 ~ load50</code>），同时发起高并发抢票请求，对比 V1 Check-Then-Act 竞态超卖（验证失败）与 V2 数据库原子条件更新 + 唯一索引（验证成功）。</p>
+            <div class="inline-form">
+                <label>名额上限
+                    <input id="labCapacity" type="number" value="10" min="2" max="25" />
+                </label>
+                <label>并发线程数
+                    <input id="labConcurrency" type="number" value="40" min="15" max="50" />
+                </label>
+                <button class="btn primary" id="btnRunLabConcurrency" onclick="runLiveConcurrencyLab()">运行实机对照实验</button>
+            </div>
+            <div id="labConcurrencyResult" class="lab-result"></div>
+        </div>
+
+        <div class="panel" style="margin-top: 16px;">
+            <h3>实验 2 ~ 4：自动化外部压测与安全渗透验证脚本</h3>
+            <p class="muted">项目已内置独立外部 HTTP 测试脚本 <code>scripts/run_experiments.py</code>，可直接执行并发抢票、重复提交、电子围栏绕过/边界值、越权访问拦截、签到码防爆破限流、伪造图片魔数拦截全套实验，并自动输出 Markdown 验证报告。</p>
+            <pre class="code-box">python scripts/run_experiments.py --base-url http://localhost:8080 --report EXPERIMENT_REPORT.md</pre>
+        </div>
+    </section>
+</main>
+
+<!-- Auth Modal -->
+<div id="authModal" class="modal hidden">
+    <div class="modal-card small">
+        <div class="modal-header">
+            <h3 id="authModalTitle">统一身份登录</h3>
+            <button class="icon-btn" onclick="closeModal('authModal')">&times;</button>
+        </div>
+        <div class="auth-switch">
+            <button id="authTabLogin" class="active" onclick="setAuthMode('login')">登录</button>
+            <button id="authTabRegister" onclick="setAuthMode('register')">学生注册</button>
+        </div>
+        <form id="loginForm" onsubmit="submitLogin(event)">
+            <label>用户名 <input id="loginUsername" required placeholder="输入用户名" /></label>
+            <label>密码 <input id="loginPassword" type="password" required placeholder="输入密码" /></label>
+            <button class="btn primary full" type="submit">立即登录</button>
+            <div class="quick-demo">
+                <span>演示账号快捷填入：</span>
+                <button type="button" class="chip" onclick="fillDemo('stu1','stu123')">学生 stu1</button>
+                <button type="button" class="chip" onclick="fillDemo('org1','org123')">组织者 org1</button>
+                <button type="button" class="chip" onclick="fillDemo('admin','admin123')">管理员 admin</button>
+            </div>
+        </form>
+        <form id="registerForm" class="hidden" onsubmit="submitRegister(event)">
+            <label>用户名 <input id="regUsername" required minlength="3" placeholder="3-32位字母或数字" /></label>
+            <label>密码 <input id="regPassword" type="password" required minlength="6" placeholder="至少6位" /></label>
+            <label>姓名 <input id="regFullName" required placeholder="真实姓名" /></label>
+            <label>学号 <input id="regStudentNo" placeholder="例如 202401088" /></label>
+            <label>学院 <input id="regDepartment" placeholder="例如 计算机学院" /></label>
+            <button class="btn primary full" type="submit">注册学生账号</button>
+        </form>
+    </div>
+</div>
+
+<!-- Generic Detail / Action Modal -->
+<div id="detailModal" class="modal hidden">
+    <div class="modal-card large">
+        <div class="modal-header">
+            <h3 id="detailModalTitle">活动详情</h3>
+            <button class="icon-btn" onclick="closeModal('detailModal')">&times;</button>
+        </div>
+        <div id="detailModalBody"></div>
+    </div>
+</div>
+
+<!-- Create Activity Modal -->
+<div id="createActivityModal" class="modal hidden">
+    <div class="modal-card large">
+        <div class="modal-header">
+            <h3>创建校园活动（含电子围栏配置）</h3>
+            <button class="icon-btn" onclick="closeModal('createActivityModal')">&times;</button>
+        </div>
+        <form id="createActivityForm" onsubmit="submitCreateActivity(event)">
+            <div class="form-grid">
+                <label>活动名称 <input id="caTitle" required placeholder="例如：春季校园黑客马拉松" /></label>
+                <label>活动类别 <select id="caCategory" required></select></label>
+                <label>活动地点 <input id="caLocation" required placeholder="例如：中心校区学术大礼堂" /></label>
+                <label>人数上限 <input id="caCapacity" type="number" min="1" max="5000" value="50" required /></label>
+                <label>报名开始时间 <input id="caRegStart" type="datetime-local" required /></label>
+                <label>报名截止时间 <input id="caRegEnd" type="datetime-local" required /></label>
+                <label>活动开始时间 <input id="caEventStart" type="datetime-local" required /></label>
+                <label>活动结束时间 <input id="caEventEnd" type="datetime-local" required /></label>
+            </div>
+            <label>活动介绍 <textarea id="caDesc" rows="3" required placeholder="介绍活动内容、流程及参与要求..."></textarea></label>
+
+            <div class="form-grid" style="margin-top: 10px;">
+                <div>
+                    <label>上传活动海报（JPG/PNG/WEBP，后端校验文件魔数）
+                        <input id="caPosterFile" type="file" accept=".jpg,.jpeg,.png,.webp" onchange="uploadPosterFile()" />
+                    </label>
+                    <input id="caPosterUrl" type="hidden" />
+                    <div id="caPosterPreview" class="poster-preview muted">暂未上传海报</div>
+                </div>
+                <div>
+                    <label>电子围栏半径（米）
+                        <input id="caRadius" type="number" min="10" max="1000" value="100" oninput="redrawCreateFenceMap()" />
+                    </label>
+                    <div class="coord-row">
+                        <label>中心纬度 <input id="caLat" type="number" step="0.000001" value="31.230400" oninput="redrawCreateFenceMap()" /></label>
+                        <label>中心经度 <input id="caLng" type="number" step="0.000001" value="121.473700" oninput="redrawCreateFenceMap()" /></label>
+                    </div>
+                </div>
+            </div>
+
+            <div class="map-box">
+                <div class="map-hint">点击下方校园电子围栏地图直接拾取活动中心坐标：</div>
+                <canvas id="createFenceCanvas" width="680" height="220"></canvas>
+            </div>
+
+            <div class="modal-footer">
+                <button type="button" class="btn" onclick="closeModal('createActivityModal')">取消</button>
+                <button type="submit" class="btn primary">提交管理员审核</button>
+            </div>
+        </form>
+    </div>
+</div>
+
+<!-- Check-in Modal with Interactive Geofence Radar -->
+<div id="checkinModal" class="modal hidden">
+    <div class="modal-card medium">
+        <div class="modal-header">
+            <h3 id="checkinModalTitle">现场电子围栏签到</h3>
+            <button class="icon-btn" onclick="closeModal('checkinModal')">&times;</button>
+        </div>
+        <form onsubmit="submitCheckIn(event)">
+            <input type="hidden" id="ciActivityId" />
+            <div class="fence-banner" id="ciFenceBanner"></div>
+            <label>现场签到码
+                <input id="ciCode" required placeholder="输入组织者发布的限时签到码（如 AI2026）" />
+            </label>
+            <div class="coord-row">
+                <label>当前纬度 <input id="ciLat" type="number" step="0.000001" required oninput="redrawCheckinFenceMap()" /></label>
+                <label>当前经度 <input id="ciLng" type="number" step="0.000001" required oninput="redrawCheckinFenceMap()" /></label>
+            </div>
+            <div class="btn-row" style="margin-bottom: 8px;">
+                <button type="button" class="btn small" onclick="useBrowserGeolocation()">获取浏览器定位</button>
+                <button type="button" class="btn small" onclick="simulateInsideFence()">模拟围栏内坐标</button>
+                <button type="button" class="btn small danger-outline" onclick="simulateOutsideFence()">模拟围栏外坐标（测试拦截）</button>
+            </div>
+            <div class="map-box">
+                <div class="map-hint">点击校园地图任意位置可模拟当前所在点，绿色圈为允许签到电子围栏：</div>
+                <canvas id="checkinFenceCanvas" width="560" height="220"></canvas>
+            </div>
+            <div id="ciDistancePreview" class="distance-preview"></div>
+            <div class="modal-footer">
+                <button type="button" class="btn" onclick="closeModal('checkinModal')">关闭</button>
+                <button type="submit" class="btn primary">提交签到（后端强校验）</button>
+            </div>
+        </form>
+    </div>
+</div>
+
+<script src="/js/app.js"></script>
+</body>
+</html>
