@@ -261,6 +261,7 @@ function renderActivityCard(a) {
     const myReg = a.myRegistration;
     const isRegistered = myReg && myReg.status === 'REGISTERED';
     const isStudent = state.user?.role === 'STUDENT';
+    const isManager = state.user && (state.user.role === 'ADMIN' || (state.user.role === 'ORGANIZER' && a.organizerId === state.user.id));
 
     let actionBtn = '';
     if (!state.user) {
@@ -284,6 +285,14 @@ function renderActivityCard(a) {
         } else {
             actionBtn = `<button class="btn primary small" onclick="registerActivity(${a.id})">立即报名</button>`;
         }
+    } else if (isManager) {
+        if (a.checkinOpen) {
+            actionBtn = `<button class="btn primary small" onclick="openLiveQrModal(${a.id})">动态签到码大屏</button>`;
+        } else if (a.status === 'APPROVED') {
+            actionBtn = `<button class="btn success small" onclick="openCheckInPrompt(${a.id})">开启签到</button>`;
+        }
+    } else if (state.user.role === 'ORGANIZER') {
+        actionBtn = `<span class="badge">其他组织者活动（权限隔离）</span>`;
     }
 
     const posterHtml = a.posterUrl
@@ -301,7 +310,7 @@ function renderActivityCard(a) {
                 <div class="meta-row">
                     <span class="badge">${escapeHtml(a.categoryName)}</span>
                     ${fenceBadge}
-                    ${a.checkinOpen ? `<span class="badge checkin-open">${a.dynamicCheckinEnabled ? '30s动态码签到中' : '签到已开启'}</span>` : ''}
+                    ${a.checkinOpen ? `<span class="badge checkin-open">${a.dynamicCheckinEnabled ? '30s动态码签到中' : '签到已开启'}${a.checkinCode ? ' · ' + escapeHtml(a.checkinCode) : ''}</span>` : ''}
                 </div>
                 <h3 class="card-title">${escapeHtml(a.title)}</h3>
                 <div class="muted">${escapeHtml(a.description.slice(0, 72))}${a.description.length > 72 ? '...' : ''}</div>
@@ -376,6 +385,7 @@ async function openActivityDetail(id) {
                 <div><strong>举办时间：</strong>${fmtTime(a.eventStartTime)} ~ ${fmtTime(a.eventEndTime)}</div>
                 <div><strong>名额情况：</strong>${a.registeredCount} / ${a.maxCapacity}（剩余 ${a.remainingSeats}，候补 ${a.waitlistCount || 0} 人）</div>
                 <div><strong>签到模式：</strong>${a.checkinOpen ? (a.dynamicCheckinEnabled ? '30秒滚动动态 TOTP 码已开启' : '静态限时签到码已开启') + '（截止 ' + fmtTime(a.checkinCodeExpiresAt) + '）' : '未开启'}</div>
+                ${a.checkinOpen && a.checkinCode ? `<div style="margin-top:6px;"><strong>当前现场签到码：</strong><code style="font-size:15px;font-weight:700;color:#1d4ed8;">${escapeHtml(a.checkinCode)}</code> <button class="btn primary small" style="margin-left:8px;" onclick="openLiveQrModal(${a.id})">打开动态签到码大屏</button></div>` : ''}
             </div>
             <h4>活动通知</h4>
             ${noticesHtml}
