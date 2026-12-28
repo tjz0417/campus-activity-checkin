@@ -10,9 +10,13 @@ import edu.campus.activity.service.RegistrationService;
 import jakarta.servlet.http.HttpServletRequest;
 import jakarta.validation.Valid;
 import jakarta.validation.constraints.*;
+import org.springframework.http.HttpHeaders;
+import org.springframework.http.MediaType;
+import org.springframework.http.ResponseEntity;
 import org.springframework.web.bind.annotation.*;
 import org.springframework.web.multipart.MultipartFile;
 
+import java.nio.charset.StandardCharsets;
 import java.time.LocalDateTime;
 import java.util.*;
 import java.util.function.Function;
@@ -28,6 +32,7 @@ public class ActivityController {
     private final ActivityCategoryRepository categoryRepository;
     private final ActivityRepository activityRepository;
     private final RegistrationRepository registrationRepository;
+    private final WaitlistRepository waitlistRepository;
     private final ActivityNoticeRepository noticeRepository;
     private final ActivityReviewRepository reviewRepository;
     private final AuthHelper authHelper;
@@ -38,6 +43,7 @@ public class ActivityController {
                               ActivityCategoryRepository categoryRepository,
                               ActivityRepository activityRepository,
                               RegistrationRepository registrationRepository,
+                              WaitlistRepository waitlistRepository,
                               ActivityNoticeRepository noticeRepository,
                               ActivityReviewRepository reviewRepository,
                               AuthHelper authHelper) {
@@ -47,6 +53,7 @@ public class ActivityController {
         this.categoryRepository = categoryRepository;
         this.activityRepository = activityRepository;
         this.registrationRepository = registrationRepository;
+        this.waitlistRepository = waitlistRepository;
         this.noticeRepository = noticeRepository;
         this.reviewRepository = reviewRepository;
         this.authHelper = authHelper;
@@ -93,38 +100,50 @@ public class ActivityController {
     }
 
     @PostMapping("/activities")
-    public Map<String, Object> createActivity(@Valid @RequestBody CreateActivityRequest req, HttpServletRequest request) {
+    public Map<String, Object> createActivity(@Valid @RequestBody ActivityPayload req, HttpServletRequest request) {
         AuthenticatedUser user = authHelper.requireRole(request, Role.ORGANIZER, Role.ADMIN);
-        Activity created = activityService.createActivity(user, new ActivityService.CreateActivityCommand(
-                req.title(),
-                req.categoryId(),
-                req.description(),
-                req.locationName(),
-                req.fenceLat(),
-                req.fenceLng(),
-                req.fenceRadiusMeters(),
-                req.eventStartTime(),
-                req.eventEndTime(),
-                req.regStartTime(),
-                req.regEndTime(),
-                req.maxCapacity(),
-                req.posterUrl()
-        ));
+        Activity created = activityService.createActivity(user, toCommand(req));
         return Map.of("success", true, "message", "活动已创建并提交管理员审核", "data", created);
+    }
+
+    @PutMapping("/activities/{id}")
+    public Map<String, Object> updateActivity(@PathVariable Long id,
+                                              @Valid @RequestBody ActivityPayload req,
+                                              HttpServletRequest request) {
+        AuthenticatedUser user = authHelper.requireRole(request, Role.ORGANIZER, Role.ADMIN);
+        Activity updated = activityService.updateAndResubmitActivity(id, user, toCommand(req));
+        return Map.of("success", true, "message", "活动已修改并重新提交管理员审核", "data", updated);
     }
 
     @PostMapping("/activities/{id}/register")
     public Map<String, Object> register(@PathVariable Long id, HttpServletRequest request) {
         AuthenticatedUser student = authHelper.requireRole(request, Role.STUDENT);
-        Registration reg = registrationService.registerSafe(id, student);
+        Registration reg = registrationService.registerFastV3(id, student);
         return Map.of("success", true, "message", "报名成功", "data", reg);
     }
 
     @DeleteMapping("/activities/{id}/register")
     public Map<String, Object> cancelRegistration(@PathVariable Long id, HttpServletRequest request) {
         AuthenticatedUser student = authHelper.requireRole(request, Role.STUDENT);
-        registrationService.cancelRegistration(id, student);
-        return Map.of("success", true, "message", "已取消报名");
+        Map<String, Object> outcome = registrationService.cancelRegistration(id, student);
+        String msg = outcome.get("promotedStudentName") != null
+                ? "已取消报名，系统已自动将名额递补给候补队列顺位同学：" + outcome.get("promotedStudentName")
+                : "已取消报名";
+        return Map.of("success", true, "message", msg, "data", outcome);
+    }
+
+    @PostMapping("/activities/{id}/waitlist")
+    public Map<String, Object> joinWaitlist(@PathVariable Long id, HttpServletRequest request) {
+        AuthenticatedUser student = authHelper.requireRole(request, Role.STUDENT);
+        Map<String, Object> res = registrationService.joinWaitlist(id, student);
+        return Map.of("success", true, "message", "已加入候补队列，当前排第 " + res.get("position") + " 位", "data", res);
+    }
+
+    @DeleteMapping("/activities/{id}/waitlist")
+    public Map<String, Object> leaveWaitlist(@PathVariable Long id, HttpServletRequest request) {
+        AuthenticatedUser student = authHelper.requireRole(request, Role.STUDENT);
+        registrationService.leaveWaitlist(id, student);
+        return Map.of("success", true, "message", "已退出候补队列");
     }
 
     @PostMapping("/activities/{id}/checkin/open")
@@ -134,7 +153,14 @@ public class ActivityController {
         AuthenticatedUser user = authHelper.requireRole(request, Role.ORGANIZER, Role.ADMIN);
         int ttl = (req != null && req.ttlMinutes() != null) ? req.ttlMinutes() : 15;
         String customCode = req != null ? req.customCode() : null;
-        return Map.of("success", true, "data", activityService.openCheckIn(id, user, ttl, customCode));
+        boolean dynamicMode = req != null && Boolean.TRUE.equals(req.dynamicMode());
+        return Map.of("success", true, "data", activityService.openCheckIn(id, user, ttl, customCode, dynamicMode));
+    }
+
+    @GetMapping("/activities/{id}/checkin/live-code")
+    public Map<String, Object> liveCheckInCode(@PathVariable Long id, HttpServletRequest request) {
+        AuthenticatedUser user = authHelper.requireRole(request, Role.ORGANIZER, Role.ADMIN);
+        return Map.of("success", true, "data", activityService.getLiveCheckInCode(id, user));
     }
 
     @PostMapping("/activities/{id}/checkin/close")
@@ -149,7 +175,11 @@ public class ActivityController {
                                               @Valid @RequestBody CheckInRequest req,
                                               HttpServletRequest request) {
         AuthenticatedUser student = authHelper.requireRole(request, Role.STUDENT);
-        Map<String, Object> res = registrationService.checkIn(id, student, req.code(), req.lat(), req.lng(), true);
+        String nonce = request.getHeader("X-Request-Nonce");
+        String ts = request.getHeader("X-Request-Timestamp");
+        Map<String, Object> res = registrationService.checkIn(
+                id, student, req.code(), req.lat(), req.lng(),
+                req.deviceId(), nonce, ts, true, true);
         return Map.of("success", true, "message", "现场签到成功", "data", res);
     }
 
@@ -177,6 +207,16 @@ public class ActivityController {
         return Map.of("success", true, "data", activityService.getRoster(id, user));
     }
 
+    @GetMapping("/activities/{id}/roster/export")
+    public ResponseEntity<byte[]> exportRosterCsv(@PathVariable Long id, HttpServletRequest request) {
+        AuthenticatedUser user = authHelper.requireRole(request, Role.ORGANIZER, Role.ADMIN);
+        String csv = activityService.exportRosterCsv(id, user);
+        return ResponseEntity.ok()
+                .header(HttpHeaders.CONTENT_DISPOSITION, "attachment; filename=activity-" + id + "-roster.csv")
+                .contentType(new MediaType("text", "csv", StandardCharsets.UTF_8))
+                .body(csv.getBytes(StandardCharsets.UTF_8));
+    }
+
     @GetMapping("/activities/{id}/stats")
     public Map<String, Object> getActivityStats(@PathVariable Long id, HttpServletRequest request) {
         AuthenticatedUser user = authHelper.requireRole(request, Role.ORGANIZER, Role.ADMIN);
@@ -187,6 +227,7 @@ public class ActivityController {
     public Map<String, Object> myRegistrations(HttpServletRequest request) {
         AuthenticatedUser student = authHelper.requireRole(request, Role.STUDENT);
         List<Registration> regs = registrationRepository.findByStudentIdOrderByRegisteredAtDesc(student.userId());
+        List<WaitlistEntry> waitlists = waitlistRepository.findByStudentIdOrderByCreatedAtDesc(student.userId());
         Map<Long, Activity> actMap = activityRepository.findAll().stream()
                 .collect(Collectors.toMap(Activity::getId, Function.identity()));
         List<Long> registeredActIds = regs.stream()
@@ -205,9 +246,12 @@ public class ActivityController {
             item.put("activityId", r.getActivityId());
             item.put("activityTitle", a != null ? a.getTitle() : "未知活动");
             item.put("locationName", a != null ? a.getLocationName() : "");
+            item.put("fenceType", a != null ? a.getFenceType().name() : "CIRCLE");
             item.put("fenceLat", a != null ? a.getFenceLat() : 0.0);
             item.put("fenceLng", a != null ? a.getFenceLng() : 0.0);
             item.put("fenceRadiusMeters", a != null ? a.getFenceRadiusMeters() : 100.0);
+            item.put("fencePolygonJson", a != null ? a.getFencePolygonJson() : null);
+            item.put("dynamicCheckinEnabled", a != null && a.isDynamicCheckinEnabled());
             item.put("eventStartTime", a != null ? a.getEventStartTime() : null);
             item.put("eventEndTime", a != null ? a.getEventEndTime() : null);
             item.put("checkinOpen", a != null && a.isCheckinOpen());
@@ -219,6 +263,18 @@ public class ActivityController {
             item.put("checkinDistanceMeters", r.getCheckinDistanceMeters());
             item.put("reviewed", reviewed);
             return item;
+        }).toList();
+
+        List<Map<String, Object>> waitlistViews = waitlists.stream().map(w -> {
+            Activity a = actMap.get(w.getActivityId());
+            Map<String, Object> m = new LinkedHashMap<>();
+            m.put("id", w.getId());
+            m.put("activityId", w.getActivityId());
+            m.put("activityTitle", a != null ? a.getTitle() : "未知活动");
+            m.put("status", w.getStatus().name());
+            m.put("createdAt", w.getCreatedAt());
+            m.put("promotedAt", w.getPromotedAt());
+            return m;
         }).toList();
 
         List<Map<String, Object>> noticeViews = notices.stream().map(n -> {
@@ -233,17 +289,39 @@ public class ActivityController {
             return m;
         }).toList();
 
-        return Map.of("success", true, "registrations", records, "notices", noticeViews);
+        return Map.of("success", true, "registrations", records, "waitlists", waitlistViews, "notices", noticeViews);
     }
 
-    public record CreateActivityRequest(
+    private ActivityService.ActivityCommand toCommand(ActivityPayload req) {
+        return new ActivityService.ActivityCommand(
+                req.title(),
+                req.categoryId(),
+                req.description(),
+                req.locationName(),
+                req.fenceType() != null ? req.fenceType() : GeofenceType.CIRCLE,
+                req.fenceLat() != null ? req.fenceLat() : 31.2304,
+                req.fenceLng() != null ? req.fenceLng() : 121.4737,
+                req.fenceRadiusMeters() != null ? req.fenceRadiusMeters() : 100.0,
+                req.fencePolygonJson(),
+                req.eventStartTime(),
+                req.eventEndTime(),
+                req.regStartTime(),
+                req.regEndTime(),
+                req.maxCapacity(),
+                req.posterUrl()
+        );
+    }
+
+    public record ActivityPayload(
             @NotBlank String title,
             @NotNull Long categoryId,
             @NotBlank String description,
             @NotBlank String locationName,
-            @NotNull Double fenceLat,
-            @NotNull Double fenceLng,
-            @NotNull Double fenceRadiusMeters,
+            GeofenceType fenceType,
+            Double fenceLat,
+            Double fenceLng,
+            Double fenceRadiusMeters,
+            String fencePolygonJson,
             @NotNull LocalDateTime eventStartTime,
             @NotNull LocalDateTime eventEndTime,
             @NotNull LocalDateTime regStartTime,
@@ -252,12 +330,13 @@ public class ActivityController {
             String posterUrl
     ) {}
 
-    public record OpenCheckInRequest(Integer ttlMinutes, String customCode) {}
+    public record OpenCheckInRequest(Integer ttlMinutes, String customCode, Boolean dynamicMode) {}
 
     public record CheckInRequest(
             @NotBlank(message = "签到码不能为空") String code,
             @NotNull(message = "纬度不能为空") Double lat,
-            @NotNull(message = "经度不能为空") Double lng
+            @NotNull(message = "经度不能为空") Double lng,
+            String deviceId
     ) {}
 
     public record NoticeRequest(@NotBlank String title, @NotBlank String content) {}

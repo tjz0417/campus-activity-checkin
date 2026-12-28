@@ -44,6 +44,9 @@ public class Registration {
     @Column(name = "checkin_distance_meters")
     private Double checkinDistanceMeters;
 
+    @Column(name = "checkin_device_id", length = 128)
+    private String checkinDeviceId;
+
     public Long getId() { return id; }
     public void setId(Long id) { this.id = id; }
 
@@ -76,4 +79,7 @@ public class Registration {
 
     public Double getCheckinDistanceMeters() { return checkinDistanceMeters; }
     public void setCheckinDistanceMeters(Double checkinDistanceMeters) { this.checkinDistanceMeters = checkinDistanceMeters; }
+
+    public String getCheckinDeviceId() { return checkinDeviceId; }
+    public void setCheckinDeviceId(String checkinDeviceId) { this.checkinDeviceId = checkinDeviceId; }
 }

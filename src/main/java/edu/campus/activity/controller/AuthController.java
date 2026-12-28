@@ -8,6 +8,7 @@ import edu.campus.activity.security.AuthHelper;
 import edu.campus.activity.security.AuthenticatedUser;
 import edu.campus.activity.security.JwtService;
 import edu.campus.activity.service.AuditLogService;
+import edu.campus.activity.service.LoginProtectionService;
 import jakarta.servlet.http.HttpServletRequest;
 import jakarta.validation.Valid;
 import jakarta.validation.constraints.NotBlank;
@@ -29,25 +30,32 @@ public class AuthController {
     private final JwtService jwtService;
     private final AuthHelper authHelper;
     private final AuditLogService auditLogService;
+    private final LoginProtectionService loginProtectionService;
 
     public AuthController(UserRepository userRepository,
                           PasswordEncoder passwordEncoder,
                           JwtService jwtService,
                           AuthHelper authHelper,
-                          AuditLogService auditLogService) {
+                          AuditLogService auditLogService,
+                          LoginProtectionService loginProtectionService) {
         this.userRepository = userRepository;
         this.passwordEncoder = passwordEncoder;
         this.jwtService = jwtService;
         this.authHelper = authHelper;
         this.auditLogService = auditLogService;
+        this.loginProtectionService = loginProtectionService;
     }
 
     @PostMapping("/login")
     public Map<String, Object> login(@Valid @RequestBody LoginRequest req, HttpServletRequest request) {
         String ip = authHelper.extractClientIp(request);
-        User user = userRepository.findByUsername(req.username().trim())
+        String username = req.username().trim();
+        loginProtectionService.checkNotLocked(username, ip);
+
+        User user = userRepository.findByUsername(username)
                 .orElseThrow(() -> {
-                    auditLogService.record("LOGIN_FAILED", "WARN", req.username(), "UNKNOWN", ip,
+                    loginProtectionService.recordFailure(username, ip);
+                    auditLogService.record("LOGIN_FAILED", "WARN", username, "UNKNOWN", ip,
                             "POST /api/auth/login", "用户名不存在");
                     return new ApiException(HttpStatus.UNAUTHORIZED, "INVALID_CREDENTIALS", "用户名或密码错误");
                 });
@@ -59,11 +67,13 @@ public class AuthController {
         }
 
         if (!passwordEncoder.matches(req.password(), user.getPasswordHash())) {
+            loginProtectionService.recordFailure(username, ip);
             auditLogService.record("LOGIN_FAILED", "WARN", user.getUsername(), user.getRole().name(), ip,
                     "POST /api/auth/login", "密码校验失败");
             throw new ApiException(HttpStatus.UNAUTHORIZED, "INVALID_CREDENTIALS", "用户名或密码错误");
         }
 
+        loginProtectionService.clear(username);
         String token = jwtService.generateToken(user);
         Map<String, Object> res = new LinkedHashMap<>();
         res.put("success", true);
@@ -85,7 +95,6 @@ public class AuthController {
         user.setFullName(req.fullName().trim());
         user.setStudentNo(req.studentNo() != null ? req.studentNo().trim() : "");
         user.setDepartment(req.department() != null ? req.department().trim() : "");
-        // Self-registration strictly creates STUDENT role to prevent privilege escalation
         user.setRole(Role.STUDENT);
         user.setEnabled(true);
         user.setCreatedAt(LocalDateTime.now());

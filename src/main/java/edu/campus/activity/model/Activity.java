@@ -25,6 +25,10 @@ public class Activity {
     @Column(name = "location_name", nullable = false, length = 128)
     private String locationName;
 
+    @Enumerated(EnumType.STRING)
+    @Column(name = "fence_type", nullable = false, length = 16)
+    private GeofenceType fenceType = GeofenceType.CIRCLE;
+
     @Column(name = "fence_lat", nullable = false)
     private double fenceLat;
 
@@ -33,6 +37,9 @@ public class Activity {
 
     @Column(name = "fence_radius_meters", nullable = false)
     private double fenceRadiusMeters = 100.0;
+
+    @Column(name = "fence_polygon_json", columnDefinition = "TEXT")
+    private String fencePolygonJson;
 
     @Column(name = "event_start_time", nullable = false)
     private LocalDateTime eventStartTime;
@@ -71,6 +78,12 @@ public class Activity {
     @Column(name = "checkin_code_expires_at")
     private LocalDateTime checkinCodeExpiresAt;
 
+    @Column(name = "dynamic_checkin_enabled", nullable = false)
+    private boolean dynamicCheckinEnabled = false;
+
+    @Column(name = "checkin_secret", length = 64)
+    private String checkinSecret;
+
     @Version
     private Long version = 0L;
 
@@ -98,6 +111,9 @@ public class Activity {
     public String getLocationName() { return locationName; }
     public void setLocationName(String locationName) { this.locationName = locationName; }
 
+    public GeofenceType getFenceType() { return fenceType; }
+    public void setFenceType(GeofenceType fenceType) { this.fenceType = fenceType != null ? fenceType : GeofenceType.CIRCLE; }
+
     public double getFenceLat() { return fenceLat; }
     public void setFenceLat(double fenceLat) { this.fenceLat = fenceLat; }
 
@@ -106,6 +122,9 @@ public class Activity {
 
     public double getFenceRadiusMeters() { return fenceRadiusMeters; }
     public void setFenceRadiusMeters(double fenceRadiusMeters) { this.fenceRadiusMeters = fenceRadiusMeters; }
+
+    public String getFencePolygonJson() { return fencePolygonJson; }
+    public void setFencePolygonJson(String fencePolygonJson) { this.fencePolygonJson = fencePolygonJson; }
 
     public LocalDateTime getEventStartTime() { return eventStartTime; }
     public void setEventStartTime(LocalDateTime eventStartTime) { this.eventStartTime = eventStartTime; }
@@ -142,6 +161,12 @@ public class Activity {
 
     public LocalDateTime getCheckinCodeExpiresAt() { return checkinCodeExpiresAt; }
     public void setCheckinCodeExpiresAt(LocalDateTime checkinCodeExpiresAt) { this.checkinCodeExpiresAt = checkinCodeExpiresAt; }
+
+    public boolean isDynamicCheckinEnabled() { return dynamicCheckinEnabled; }
+    public void setDynamicCheckinEnabled(boolean dynamicCheckinEnabled) { this.dynamicCheckinEnabled = dynamicCheckinEnabled; }
+
+    public String getCheckinSecret() { return checkinSecret; }
+    public void setCheckinSecret(String checkinSecret) { this.checkinSecret = checkinSecret; }
 
     public Long getVersion() { return version; }
     public void setVersion(Long version) { this.version = version; }

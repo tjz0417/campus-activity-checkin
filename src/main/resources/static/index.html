@@ -3,7 +3,7 @@
 <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <title>校园活动报名与签到管理系统</title>
+    <title>校园活动报名与签到管理系统 v2.0</title>
     <link rel="stylesheet" href="/css/styles.css" />
 </head>
 <body>
@@ -11,8 +11,8 @@
     <div class="brand" onclick="switchTab('discover')">
         <span class="brand-badge">CAM</span>
         <div>
-            <div class="brand-title">校园活动报名与签到管理系统</div>
-            <div class="brand-sub">电子围栏 · 高并发防超卖 · 全链路安全审计</div>
+            <div class="brand-title">校园活动报名与签到管理系统 <span class="ver-tag">v2.0</span></div>
+            <div class="brand-sub">圆形/多边形电子围栏 · 30s动态TOTP防代签 · V1/V2/V3高并发 · 候补递补</div>
         </div>
     </div>
     <nav class="nav-links" id="navLinks"></nav>
@@ -27,7 +27,7 @@
         <div class="hero-bar">
             <div>
                 <h1>校园活动广场</h1>
-                <p>浏览全校审核通过的讲座、竞赛与文体活动，在线报名并完成现场电子围栏签到。</p>
+                <p>浏览全校审核通过的讲座、竞赛与文体活动，支持高并发抢票、满员自动候补、圆形/多边形电子围栏签到与防代签验证。</p>
             </div>
             <div class="filter-bar">
                 <input id="searchKeyword" type="text" placeholder="搜索活动名称、地点或简介..." />
@@ -50,13 +50,19 @@
     <!-- 2. Student Personal Center -->
     <section id="tab-student" class="tab-panel hidden">
         <div class="section-header">
-            <h2>我的报名与签到记录</h2>
+            <h2>我的报名、候补与签到记录</h2>
             <button class="btn" onclick="loadStudentCenter()">刷新</button>
         </div>
         <div class="split-2-1">
-            <div class="panel">
-                <h3>已报名活动</h3>
-                <div id="studentRegList"></div>
+            <div class="stack">
+                <div class="panel">
+                    <h3>已报名活动</h3>
+                    <div id="studentRegList"></div>
+                </div>
+                <div class="panel">
+                    <h3>我的候补队列（名额释放后按顺序自动递补）</h3>
+                    <div id="studentWaitlistList"></div>
+                </div>
             </div>
             <div class="panel">
                 <h3>活动通知收件箱</h3>
@@ -83,6 +89,22 @@
 
         <div id="adminStatsCards" class="kpi-grid"></div>
 
+        <!-- Visual Analytics Charts -->
+        <div class="chart-grid" style="margin-bottom: 18px;">
+            <div class="panel">
+                <h4 style="margin:0 0 10px;">活动分类占比分布</h4>
+                <canvas id="chartCategoryDonut" width="360" height="210"></canvas>
+            </div>
+            <div class="panel">
+                <h4 style="margin:0 0 10px;">各活动报名数与到场率对比</h4>
+                <canvas id="chartAttendanceBar" width="420" height="210"></canvas>
+            </div>
+            <div class="panel">
+                <h4 style="margin:0 0 10px;">安全与异常拦截事件统计</h4>
+                <canvas id="chartAuditBar" width="360" height="210"></canvas>
+            </div>
+        </div>
+
         <div class="subtabs">
             <button class="subtab active" onclick="switchAdminSubtab('activities', this)">活动审核与下架</button>
             <button class="subtab" onclick="switchAdminSubtab('users', this)">账号权限管理</button>
@@ -99,27 +121,30 @@
     <!-- 5. Verification Lab -->
     <section id="tab-lab" class="tab-panel hidden">
         <div class="section-header">
-            <h2>高并发与电子围栏验证实验台（失败 → 修复 → 成功）</h2>
+            <h2>高并发三级演进与安全验证实验台（失败 → 修复 → 优化）</h2>
         </div>
 
         <div class="panel">
-            <h3>实验 1：高并发抢票防超卖对照实验（V1 无锁 vs V2 原子条件更新）</h3>
-            <p class="muted">使用系统内置的真实压测学生账号（<code>load01 ~ load50</code>），同时发起高并发抢票请求，对比 V1 Check-Then-Act 竞态超卖（验证失败）与 V2 数据库原子条件更新 + 唯一索引（验证成功）。</p>
+            <h3>实验 1：高并发抢票三级演进对照（V1 无锁 → V2 DB原子更新 → V3 内存原子预扣）</h3>
+            <p class="muted">使用系统内置的 120 个真实压测学生账号（<code>load01 ~ load120</code>）同步并发抢票，直观对比超卖数、吞吐量（QPS）以及平均 / P95 延迟！</p>
             <div class="inline-form">
                 <label>名额上限
-                    <input id="labCapacity" type="number" value="10" min="2" max="25" />
+                    <input id="labCapacity" type="number" value="10" min="2" max="40" />
                 </label>
                 <label>并发线程数
-                    <input id="labConcurrency" type="number" value="40" min="15" max="50" />
+                    <input id="labConcurrency" type="number" value="80" min="20" max="120" />
                 </label>
-                <button class="btn primary" id="btnRunLabConcurrency" onclick="runLiveConcurrencyLab()">运行实机对照实验</button>
+                <button class="btn primary" id="btnRunLabConcurrency" onclick="runLiveConcurrencyLab()">运行三级实机对照实验</button>
             </div>
             <div id="labConcurrencyResult" class="lab-result"></div>
+            <div id="labChartWrap" class="hidden" style="margin-top:16px;">
+                <canvas id="labPerfChart" width="900" height="230"></canvas>
+            </div>
         </div>
 
         <div class="panel" style="margin-top: 16px;">
-            <h3>实验 2 ~ 4：自动化外部压测与安全渗透验证脚本</h3>
-            <p class="muted">项目已内置独立外部 HTTP 测试脚本 <code>scripts/run_experiments.py</code>，可直接执行并发抢票、重复提交、电子围栏绕过/边界值、越权访问拦截、签到码防爆破限流、伪造图片魔数拦截全套实验，并自动输出 Markdown 验证报告。</p>
+            <h3>全套 7 组自动化验证脚本（自动生成 Markdown 报告 + SVG 性能图表）</h3>
+            <p class="muted">涵盖：V1/V2/V3 梯度并发压测、并发防重、圆形/多边形电子围栏绕过与边界值、30s 动态 TOTP + 防重放 + 同设备防代签风控、登录防撞库锁定、越权拦截与恶意文件魔数校验、满员候补自动递补。</p>
             <pre class="code-box">python scripts/run_experiments.py --base-url http://localhost:8080 --report EXPERIMENT_REPORT.md</pre>
         </div>
     </section>
@@ -143,6 +168,7 @@
             <div class="quick-demo">
                 <span>演示账号快捷填入：</span>
                 <button type="button" class="chip" onclick="fillDemo('stu1','stu123')">学生 stu1</button>
+                <button type="button" class="chip" onclick="fillDemo('stu2','stu123')">学生 stu2</button>
                 <button type="button" class="chip" onclick="fillDemo('org1','org123')">组织者 org1</button>
                 <button type="button" class="chip" onclick="fillDemo('admin','admin123')">管理员 admin</button>
             </div>
@@ -162,21 +188,22 @@
 <div id="detailModal" class="modal hidden">
     <div class="modal-card large">
         <div class="modal-header">
-            <h3 id="detailModalTitle">活动详情</h3>
+            <h3 id="detailModalTitle">详情</h3>
             <button class="icon-btn" onclick="closeModal('detailModal')">&times;</button>
         </div>
         <div id="detailModalBody"></div>
     </div>
 </div>
 
-<!-- Create Activity Modal -->
+<!-- Create / Edit Activity Modal -->
 <div id="createActivityModal" class="modal hidden">
     <div class="modal-card large">
         <div class="modal-header">
-            <h3>创建校园活动（含电子围栏配置）</h3>
+            <h3 id="createActivityTitle">创建校园活动（支持圆形/多边形电子围栏）</h3>
             <button class="icon-btn" onclick="closeModal('createActivityModal')">&times;</button>
         </div>
         <form id="createActivityForm" onsubmit="submitCreateActivity(event)">
+            <input type="hidden" id="caEditId" />
             <div class="form-grid">
                 <label>活动名称 <input id="caTitle" required placeholder="例如：春季校园黑客马拉松" /></label>
                 <label>活动类别 <select id="caCategory" required></select></label>
@@ -198,30 +225,46 @@
                     <div id="caPosterPreview" class="poster-preview muted">暂未上传海报</div>
                 </div>
                 <div>
-                    <label>电子围栏半径（米）
-                        <input id="caRadius" type="number" min="10" max="1000" value="100" oninput="redrawCreateFenceMap()" />
+                    <label>电子围栏模式
+                        <select id="caFenceType" onchange="onFenceTypeChange()">
+                            <option value="CIRCLE">圆形围栏（Haversine 距离校验）</option>
+                            <option value="POLYGON">多边形围栏（Ray-Casting 射线法校验）</option>
+                        </select>
                     </label>
-                    <div class="coord-row">
-                        <label>中心纬度 <input id="caLat" type="number" step="0.000001" value="31.230400" oninput="redrawCreateFenceMap()" /></label>
-                        <label>中心经度 <input id="caLng" type="number" step="0.000001" value="121.473700" oninput="redrawCreateFenceMap()" /></label>
+                    <div id="caCircleControls">
+                        <label>圆形半径（米）
+                            <input id="caRadius" type="number" min="10" max="1000" value="100" oninput="redrawCreateFenceMap()" />
+                        </label>
+                        <div class="coord-row">
+                            <label>中心纬度 <input id="caLat" type="number" step="0.000001" value="31.230400" oninput="redrawCreateFenceMap()" /></label>
+                            <label>中心经度 <input id="caLng" type="number" step="0.000001" value="121.473700" oninput="redrawCreateFenceMap()" /></label>
+                        </div>
+                    </div>
+                    <div id="caPolygonControls" class="hidden">
+                        <div class="btn-row" style="margin-top:6px;">
+                            <button type="button" class="btn small" onclick="presetStadiumPolygon()">载入田径场矩形围栏</button>
+                            <button type="button" class="btn small" onclick="undoPolygonVertex()">撤销上一点</button>
+                            <button type="button" class="btn small danger-outline" onclick="clearPolygonVertices()">清空顶点</button>
+                        </div>
+                        <div id="caPolyInfo" class="muted" style="margin-top:6px;">请在下方地图依次点击至少 3 个顶点绘制多边形</div>
                     </div>
                 </div>
             </div>
 
             <div class="map-box">
-                <div class="map-hint">点击下方校园电子围栏地图直接拾取活动中心坐标：</div>
+                <div class="map-hint" id="createMapHint">点击下方校园电子围栏地图直接拾取活动中心坐标：</div>
                 <canvas id="createFenceCanvas" width="680" height="220"></canvas>
             </div>
 
             <div class="modal-footer">
                 <button type="button" class="btn" onclick="closeModal('createActivityModal')">取消</button>
-                <button type="submit" class="btn primary">提交管理员审核</button>
+                <button type="submit" class="btn primary" id="btnSubmitActivity">提交管理员审核</button>
             </div>
         </form>
     </div>
 </div>
 
-<!-- Check-in Modal with Interactive Geofence Radar -->
+<!-- Check-in Modal with Interactive Geofence Radar (Circle & Polygon) -->
 <div id="checkinModal" class="modal hidden">
     <div class="modal-card medium">
         <div class="modal-header">
@@ -231,28 +274,50 @@
         <form onsubmit="submitCheckIn(event)">
             <input type="hidden" id="ciActivityId" />
             <div class="fence-banner" id="ciFenceBanner"></div>
-            <label>现场签到码
-                <input id="ciCode" required placeholder="输入组织者发布的限时签到码（如 AI2026）" />
+            <label>现场签到码（支持静态限时码 / 30s 动态 TOTP 码）
+                <input id="ciCode" required placeholder="输入现场大屏展示的签到码（如 AI2026）" />
             </label>
             <div class="coord-row">
                 <label>当前纬度 <input id="ciLat" type="number" step="0.000001" required oninput="redrawCheckinFenceMap()" /></label>
                 <label>当前经度 <input id="ciLng" type="number" step="0.000001" required oninput="redrawCheckinFenceMap()" /></label>
             </div>
+            <label>设备指纹标识（防代签风控校验用，默认自动生成）
+                <input id="ciDeviceId" placeholder="自动识别本机设备指纹" />
+            </label>
             <div class="btn-row" style="margin-bottom: 8px;">
                 <button type="button" class="btn small" onclick="useBrowserGeolocation()">获取浏览器定位</button>
                 <button type="button" class="btn small" onclick="simulateInsideFence()">模拟围栏内坐标</button>
                 <button type="button" class="btn small danger-outline" onclick="simulateOutsideFence()">模拟围栏外坐标（测试拦截）</button>
             </div>
             <div class="map-box">
-                <div class="map-hint">点击校园地图任意位置可模拟当前所在点，绿色圈为允许签到电子围栏：</div>
+                <div class="map-hint">点击校园地图任意位置可模拟当前所在点，绿色区域为允许签到的电子围栏：</div>
                 <canvas id="checkinFenceCanvas" width="560" height="220"></canvas>
             </div>
             <div id="ciDistancePreview" class="distance-preview"></div>
             <div class="modal-footer">
                 <button type="button" class="btn" onclick="closeModal('checkinModal')">关闭</button>
-                <button type="submit" class="btn primary">提交签到（后端强校验）</button>
+                <button type="submit" class="btn primary">提交签到（防重放 + 后端强校验）</button>
             </div>
         </form>
+    </div>
+</div>
+
+<!-- Live Dynamic TOTP QR Projector Modal -->
+<div id="liveQrModal" class="modal hidden">
+    <div class="modal-card small" style="text-align:center;">
+        <div class="modal-header">
+            <h3 id="liveQrTitle">现场动态签到码大屏</h3>
+            <button class="icon-btn" onclick="closeLiveQrModal()">&times;</button>
+        </div>
+        <div id="liveQrModeBadge" class="badge checkin-open" style="margin-bottom:10px;"></div>
+        <div style="display:flex;justify-content:center;margin:8px 0;">
+            <canvas id="liveQrCanvas" width="200" height="200" style="width:200px;height:200px;cursor:default;"></canvas>
+        </div>
+        <div id="liveQrCodeText" style="font-size:34px;font-weight:900;letter-spacing:6px;color:#1d4ed8;margin:8px 0;">------</div>
+        <div class="progress-wrap" style="margin:8px 20px;">
+            <div id="liveQrBar" class="progress-bar" style="width:100%;transition:width 0.8s linear;"></div>
+        </div>
+        <div id="liveQrHint" class="muted" style="margin-top:6px;"></div>
     </div>
 </div>
 

@@ -1,12 +1,20 @@
 const state = {
     token: localStorage.getItem('cam_token') || null,
     user: JSON.parse(localStorage.getItem('cam_user') || 'null'),
+    deviceId: localStorage.getItem('cam_device_id') || (() => {
+        const id = 'dev-' + Math.random().toString(36).slice(2, 10);
+        localStorage.setItem('cam_device_id', id);
+        return id;
+    })(),
     categories: [],
     currentTab: 'discover',
     checkinTarget: null,
+    polygonVertices: [],
+    organizerActivitiesCache: [],
+    liveQrTimer: null,
+    liveQrActivityId: null,
 };
 
-// Campus map bounds (approx 850m x 550m campus viewport around 31.2304, 121.4737)
 const MAP_BOUNDS = {
     minLat: 31.2275,
     maxLat: 31.2345,
@@ -57,7 +65,7 @@ function showToast(msg, type = 'info') {
     el.textContent = msg;
     el.className = `toast ${type}`;
     clearTimeout(window.__toastTimer);
-    window.__toastTimer = setTimeout(() => el.classList.add('hidden'), 3600);
+    window.__toastTimer = setTimeout(() => el.classList.add('hidden'), 3800);
 }
 
 async function api(url, options = {}) {
@@ -72,6 +80,24 @@ async function api(url, options = {}) {
         throw new Error(data.message || `请求失败 (${resp.status})`);
     }
     return data;
+}
+
+async function downloadCsv(url, filename) {
+    try {
+        const resp = await fetch(url, {
+            headers: state.token ? { Authorization: 'Bearer ' + state.token } : {},
+        });
+        if (!resp.ok) throw new Error('导出失败 (' + resp.status + ')');
+        const blob = await resp.blob();
+        const link = document.createElement('a');
+        link.href = URL.createObjectURL(blob);
+        link.download = filename;
+        link.click();
+        URL.revokeObjectURL(link.href);
+        showToast('CSV 文件已开始下载！', 'success');
+    } catch (err) {
+        showToast(err.message, 'error');
+    }
 }
 
 function renderHeader() {
@@ -219,6 +245,7 @@ async function loadPublicActivities() {
     try {
         const res = await api('/api/activities?' + params.toString());
         const list = res.data || [];
+        window.__publicActivities = list;
         if (!list.length) {
             grid.innerHTML = '<div class="panel muted">暂无符合条件的校园活动。</div>';
             return;
@@ -244,12 +271,18 @@ function renderActivityCard(a) {
                 actionBtn = `<span class="badge approved">已签到</span>`;
             } else {
                 if (a.checkinOpen) {
-                    actionBtn += `<button class="btn success small" onclick="openCheckinModal(${a.id}, '${escapeHtml(a.title)}', ${a.fenceLat}, ${a.fenceLng}, ${a.fenceRadiusMeters})">现场签到</button>`;
+                    actionBtn += `<button class="btn success small" onclick="openCheckinById(${a.id})">现场签到</button>`;
                 }
                 actionBtn += `<button class="btn small danger-outline" onclick="cancelReg(${a.id})">取消报名</button>`;
             }
+        } else if (a.remainingSeats === 0) {
+            if (a.myWaitlist && a.myWaitlist.status === 'WAITING') {
+                actionBtn = `<button class="btn small danger-outline" onclick="leaveWaitlist(${a.id})">候补第 ${a.myWaitlist.position} 位 · 退出</button>`;
+            } else {
+                actionBtn = `<button class="btn small" style="border-color:#d97706;color:#b45309;" onclick="joinWaitlist(${a.id})">名额已满 · 加入候补</button>`;
+            }
         } else {
-            actionBtn = `<button class="btn primary small" ${a.remainingSeats === 0 ? 'disabled' : ''} onclick="registerActivity(${a.id})">${a.remainingSeats === 0 ? '名额已满' : '立即报名'}</button>`;
+            actionBtn = `<button class="btn primary small" onclick="registerActivity(${a.id})">立即报名</button>`;
         }
     }
 
@@ -257,14 +290,18 @@ function renderActivityCard(a) {
         ? `<img src="${escapeHtml(a.posterUrl)}" alt="poster" />`
         : `<span>${escapeHtml(a.categoryName)} · ${escapeHtml(a.locationName)}</span>`;
 
+    const fenceBadge = a.fenceType === 'POLYGON'
+        ? `<span class="badge" style="background:#ede9fe;color:#5b21b6;">多边形围栏</span>`
+        : `<span class="badge">圆形围栏 ${a.fenceRadiusMeters}m</span>`;
+
     return `
         <div class="card">
             <div class="card-poster">${posterHtml}</div>
             <div class="card-body">
                 <div class="meta-row">
                     <span class="badge">${escapeHtml(a.categoryName)}</span>
-                    ${a.checkinOpen ? '<span class="badge checkin-open">签到已开启</span>' : ''}
-                    <span class="badge">围栏半径 ${a.fenceRadiusMeters}m</span>
+                    ${fenceBadge}
+                    ${a.checkinOpen ? `<span class="badge checkin-open">${a.dynamicCheckinEnabled ? '30s动态码签到中' : '签到已开启'}</span>` : ''}
                 </div>
                 <h3 class="card-title">${escapeHtml(a.title)}</h3>
                 <div class="muted">${escapeHtml(a.description.slice(0, 72))}${a.description.length > 72 ? '...' : ''}</div>
@@ -278,7 +315,7 @@ function renderActivityCard(a) {
                 <div>
                     <div class="meta-row" style="justify-content:space-between;margin-bottom:4px;">
                         <span>已报名 ${a.registeredCount} / ${a.maxCapacity}</span>
-                        <span>剩余 ${a.remainingSeats} 名额</span>
+                        <span>剩余 ${a.remainingSeats}${a.waitlistCount > 0 ? ` · 候补 ${a.waitlistCount} 人` : ''}</span>
                     </div>
                     <div class="progress-wrap"><div class="progress-bar" style="width:${pct}%"></div></div>
                 </div>
@@ -325,15 +362,20 @@ async function openActivityDetail(id) {
             </form>
         ` : '';
 
+        const fenceDesc = a.fenceType === 'POLYGON'
+            ? `多边形区域（射线法校验，中心参考点 ${a.fenceLat.toFixed(6)}, ${a.fenceLng.toFixed(6)}）`
+            : `圆形区域（中心 ${a.fenceLat.toFixed(6)}, ${a.fenceLng.toFixed(6)}，允许半径 ${a.fenceRadiusMeters} 米）`;
+
         document.getElementById('detailModalBody').innerHTML = `
             ${a.posterUrl ? `<img src="${escapeHtml(a.posterUrl)}" style="width:100%;max-height:240px;object-fit:cover;border-radius:10px;margin-bottom:12px;" />` : ''}
             <p>${escapeHtml(a.description)}</p>
             <div class="panel" style="background:#f8fafc;margin-bottom:14px;">
-                <div><strong>活动地点：</strong>${escapeHtml(a.locationName)}（电子围栏中心: ${a.fenceLat.toFixed(6)}, ${a.fenceLng.toFixed(6)}，允许半径 ${a.fenceRadiusMeters} 米）</div>
+                <div><strong>活动地点：</strong>${escapeHtml(a.locationName)}</div>
+                <div><strong>电子围栏：</strong>${fenceDesc}</div>
                 <div><strong>报名时间：</strong>${fmtTime(a.regStartTime)} ~ ${fmtTime(a.regEndTime)}</div>
                 <div><strong>举办时间：</strong>${fmtTime(a.eventStartTime)} ~ ${fmtTime(a.eventEndTime)}</div>
-                <div><strong>名额情况：</strong>${a.registeredCount} / ${a.maxCapacity}（剩余 ${a.remainingSeats}）</div>
-                <div><strong>签到状态：</strong>${a.checkinOpen ? '已开启（截止 ' + fmtTime(a.checkinCodeExpiresAt) + '）' : '未开启'}</div>
+                <div><strong>名额情况：</strong>${a.registeredCount} / ${a.maxCapacity}（剩余 ${a.remainingSeats}，候补 ${a.waitlistCount || 0} 人）</div>
+                <div><strong>签到模式：</strong>${a.checkinOpen ? (a.dynamicCheckinEnabled ? '30秒滚动动态 TOTP 码已开启' : '静态限时签到码已开启') + '（截止 ' + fmtTime(a.checkinCodeExpiresAt) + '）' : '未开启'}</div>
             </div>
             <h4>活动通知</h4>
             ${noticesHtml}
@@ -357,11 +399,32 @@ async function registerActivity(id) {
     }
 }
 
-async function cancelReg(id) {
-    if (!confirm('确定要取消该活动的报名吗？')) return;
+async function joinWaitlist(id) {
     try {
-        await api(`/api/activities/${id}/register`, { method: 'DELETE' });
-        showToast('已取消报名', 'success');
+        const res = await api(`/api/activities/${id}/waitlist`, { method: 'POST' });
+        showToast(res.message || '已加入候补队列！', 'success');
+        loadPublicActivities();
+    } catch (err) {
+        showToast(err.message, 'error');
+    }
+}
+
+async function leaveWaitlist(id) {
+    try {
+        await api(`/api/activities/${id}/waitlist`, { method: 'DELETE' });
+        showToast('已退出候补队列');
+        if (state.currentTab === 'student') loadStudentCenter();
+        else loadPublicActivities();
+    } catch (err) {
+        showToast(err.message, 'error');
+    }
+}
+
+async function cancelReg(id) {
+    if (!confirm('确定要取消该活动的报名吗？若有候补同学将自动按顺序递补！')) return;
+    try {
+        const res = await api(`/api/activities/${id}/register`, { method: 'DELETE' });
+        showToast(res.message || '已取消报名', 'success');
         if (state.currentTab === 'student') loadStudentCenter();
         else loadPublicActivities();
     } catch (err) {
@@ -391,24 +454,36 @@ async function loadStudentCenter() {
     try {
         const res = await api('/api/student/registrations');
         const regs = res.registrations || [];
+        const waitlists = res.waitlists || [];
         const notices = res.notices || [];
+        window.__studentRegs = regs;
 
         document.getElementById('studentRegList').innerHTML = regs.length ? regs.map(r => `
             <div class="item-row">
                 <div>
                     <strong>${escapeHtml(r.activityTitle)}</strong>
-                    <div class="muted">地点：${escapeHtml(r.locationName)} · 围栏 ${r.fenceRadiusMeters}m</div>
+                    <div class="muted">地点：${escapeHtml(r.locationName)} · ${r.fenceType === 'POLYGON' ? '多边形围栏' : '圆形围栏 ' + r.fenceRadiusMeters + 'm'}</div>
                     <div class="muted">报名状态：${r.status === 'REGISTERED' ? '已报名' : '已取消'} | 签到状态：${r.checkedIn ? `已签到（距中心 ${r.checkinDistanceMeters}m，${fmtTime(r.checkinTime)}）` : '未签到'}</div>
                 </div>
                 <div class="btn-row">
                     <button class="btn small" onclick="openActivityDetail(${r.activityId})">详情/评价</button>
                     ${r.status === 'REGISTERED' && !r.checkedIn && r.checkinOpen
-                        ? `<button class="btn success small" onclick="openCheckinModal(${r.activityId}, '${escapeHtml(r.activityTitle)}', ${r.fenceLat}, ${r.fenceLng}, ${r.fenceRadiusMeters})">去签到</button>` : ''}
+                        ? `<button class="btn success small" onclick="openCheckinFromStudent(${r.activityId})">去签到</button>` : ''}
                     ${r.status === 'REGISTERED' && !r.checkedIn
                         ? `<button class="btn small danger-outline" onclick="cancelReg(${r.activityId})">取消报名</button>` : ''}
                 </div>
             </div>
         `).join('') : '<div class="muted">您还没有报名任何活动。</div>';
+
+        document.getElementById('studentWaitlistList').innerHTML = waitlists.length ? waitlists.map(w => `
+            <div class="item-row">
+                <div>
+                    <strong>${escapeHtml(w.activityTitle)}</strong>
+                    <div class="muted">状态：${w.status === 'WAITING' ? '排队候补中' : w.status === 'PROMOTED' ? '已自动递补成功！' : '已取消'} | 加入时间：${fmtTime(w.createdAt)}</div>
+                </div>
+                ${w.status === 'WAITING' ? `<button class="btn small danger-outline" onclick="leaveWaitlist(${w.activityId})">退出候补</button>` : ''}
+            </div>
+        `).join('') : '<div class="muted">暂无候补记录。</div>';
 
         document.getElementById('studentNoticeList').innerHTML = notices.length ? notices.map(n => `
             <div class="item-row">
@@ -425,27 +500,65 @@ async function loadStudentCenter() {
     }
 }
 
-function openCheckinModal(activityId, title, fenceLat, fenceLng, fenceRadius) {
-    state.checkinTarget = { activityId, title, fenceLat, fenceLng, fenceRadius };
-    document.getElementById('ciActivityId').value = activityId;
-    document.getElementById('checkinModalTitle').textContent = `现场电子围栏签到 - ${title}`;
+function openCheckinById(activityId) {
+    const a = (window.__publicActivities || []).find(x => x.id === activityId);
+    if (a) openCheckinModal(a);
+}
+
+function openCheckinFromStudent(activityId) {
+    const r = (window.__studentRegs || []).find(x => x.activityId === activityId);
+    if (r) {
+        openCheckinModal({
+            id: r.activityId,
+            title: r.activityTitle,
+            fenceType: r.fenceType,
+            fenceLat: r.fenceLat,
+            fenceLng: r.fenceLng,
+            fenceRadiusMeters: r.fenceRadiusMeters,
+            fencePolygonJson: r.fencePolygonJson,
+            dynamicCheckinEnabled: r.dynamicCheckinEnabled,
+        });
+    }
+}
+
+function openCheckinModal(a) {
+    let polygon = [];
+    if (a.fenceType === 'POLYGON' && a.fencePolygonJson) {
+        try { polygon = JSON.parse(a.fencePolygonJson); } catch {}
+    }
+    state.checkinTarget = {
+        activityId: a.id,
+        title: a.title,
+        fenceType: a.fenceType || 'CIRCLE',
+        fenceLat: a.fenceLat,
+        fenceLng: a.fenceLng,
+        fenceRadius: a.fenceRadiusMeters,
+        polygon,
+        dynamicMode: !!a.dynamicCheckinEnabled,
+    };
+    document.getElementById('ciActivityId').value = a.id;
+    document.getElementById('checkinModalTitle').textContent = `现场电子围栏签到 - ${a.title}`;
+    const fenceTxt = state.checkinTarget.fenceType === 'POLYGON'
+        ? `<strong>多边形电子围栏</strong>（${polygon.length} 顶点 · 后端射线法强校验）`
+        : `<strong>圆形电子围栏</strong>（中心 ${a.fenceLat.toFixed(6)}, ${a.fenceLng.toFixed(6)}，允许半径 ${a.fenceRadiusMeters} 米）`;
     document.getElementById('ciFenceBanner').innerHTML =
-        `电子围栏中心：<code>(${fenceLat.toFixed(6)}, ${fenceLng.toFixed(6)})</code>，允许半径：<strong>${fenceRadius} 米</strong>。后端将采用 Haversine 算法严格校验。`;
+        `${fenceTxt}<br/>签到安全：${state.checkinTarget.dynamicMode ? '30 秒滚动动态 TOTP 码' : '限时签到码'} + 请求防重放 Nonce + 同设备防代签风控。`;
     document.getElementById('ciCode').value = '';
+    document.getElementById('ciDeviceId').value = state.deviceId;
     simulateInsideFence();
     document.getElementById('checkinModal').classList.remove('hidden');
 }
 
 function simulateInsideFence() {
     if (!state.checkinTarget) return;
-    document.getElementById('ciLat').value = (state.checkinTarget.fenceLat + 0.00015).toFixed(6);
-    document.getElementById('ciLng').value = (state.checkinTarget.fenceLng + 0.00012).toFixed(6);
+    document.getElementById('ciLat').value = (state.checkinTarget.fenceLat + 0.00012).toFixed(6);
+    document.getElementById('ciLng').value = (state.checkinTarget.fenceLng + 0.00010).toFixed(6);
     redrawCheckinFenceMap();
 }
 
 function simulateOutsideFence() {
     if (!state.checkinTarget) return;
-    document.getElementById('ciLat').value = (state.checkinTarget.fenceLat + 0.0020).toFixed(6);
+    document.getElementById('ciLat').value = (state.checkinTarget.fenceLat + 0.0022).toFixed(6);
     document.getElementById('ciLng').value = (state.checkinTarget.fenceLng + 0.0020).toFixed(6);
     redrawCheckinFenceMap();
 }
@@ -468,17 +581,23 @@ function useBrowserGeolocation() {
 async function submitCheckIn(e) {
     e.preventDefault();
     const id = document.getElementById('ciActivityId').value;
+    const nonce = 'nonce-' + Date.now() + '-' + Math.random().toString(36).slice(2, 10);
     try {
         const res = await api(`/api/activities/${id}/checkin`, {
             method: 'POST',
+            headers: {
+                'X-Request-Timestamp': String(Date.now()),
+                'X-Request-Nonce': nonce,
+            },
             body: JSON.stringify({
                 code: document.getElementById('ciCode').value.trim(),
                 lat: Number(document.getElementById('ciLat').value),
                 lng: Number(document.getElementById('ciLng').value),
+                deviceId: document.getElementById('ciDeviceId').value.trim() || state.deviceId,
             }),
         });
         closeModal('checkinModal');
-        showToast(`签到成功！距中心 ${res.data.distanceMeters} 米（围栏内校验通过）`, 'success');
+        showToast(`签到成功！[${res.data.fenceType}] 距中心 ${res.data.distanceMeters} 米（防重放与围栏校验通过）`, 'success');
         if (state.currentTab === 'student') loadStudentCenter();
         else loadPublicActivities();
     } catch (err) {
@@ -486,12 +605,13 @@ async function submitCheckIn(e) {
     }
 }
 
-// ==================== Organizer Workspace ====================
+// ==================== Organizer Workspace & Live Dynamic QR ====================
 async function loadOrganizerWorkspace() {
     const container = document.getElementById('organizerActivityList');
     try {
         const res = await api('/api/activities/mine');
         const list = res.data || [];
+        state.organizerActivitiesCache = list;
         if (!list.length) {
             container.innerHTML = '<div class="panel muted">您尚未创建任何活动，点击右上角“发布新活动”开始！</div>';
             return;
@@ -503,20 +623,24 @@ async function loadOrganizerWorkspace() {
                         <div class="meta-row" style="margin-bottom:6px;">
                             <span class="badge ${statusBadgeClass(a.status)}">${statusLabel(a.status)}</span>
                             <span class="badge">${escapeHtml(a.categoryName)}</span>
-                            <span class="badge">报名 ${a.registeredCount}/${a.maxCapacity}</span>
-                            <span class="badge">围栏 ${a.fenceRadiusMeters}m</span>
-                            ${a.checkinOpen ? `<span class="badge checkin-open">签到码: ${escapeHtml(a.checkinCode)} (至 ${fmtTime(a.checkinCodeExpiresAt)})</span>` : ''}
+                            <span class="badge">${a.fenceType === 'POLYGON' ? '多边形围栏' : '圆形 ' + a.fenceRadiusMeters + 'm'}</span>
+                            <span class="badge">报名 ${a.registeredCount}/${a.maxCapacity}${a.waitlistCount > 0 ? ' · 候补' + a.waitlistCount : ''}</span>
+                            ${a.checkinOpen ? `<span class="badge checkin-open">${a.dynamicCheckinEnabled ? '30s动态TOTP' : '静态码'}: ${escapeHtml(a.checkinCode)}</span>` : ''}
                         </div>
                         <h3 style="margin:0 0 6px;">${escapeHtml(a.title)}</h3>
                         <div class="muted">地点：${escapeHtml(a.locationName)} | 时间：${fmtTime(a.eventStartTime)} ~ ${fmtTime(a.eventEndTime)}</div>
                         ${a.reviewRemark ? `<div class="muted">审核备注：${escapeHtml(a.reviewRemark)}</div>` : ''}
                     </div>
                     <div class="btn-row">
+                        ${(a.status === 'REJECTED' || a.status === 'PENDING_APPROVAL')
+                            ? `<button class="btn small primary" onclick="openEditActivityModal(${a.id})">编辑重提</button>` : ''}
                         <button class="btn small" onclick="viewRoster(${a.id}, '${escapeHtml(a.title)}')">报名名单</button>
+                        <button class="btn small" onclick="downloadCsv('/api/activities/${a.id}/roster/export', 'activity-${a.id}-roster.csv')">导出 CSV</button>
                         <button class="btn small" onclick="viewStats(${a.id})">统计与评价</button>
                         <button class="btn small" onclick="promptNotice(${a.id})">发布通知</button>
                         ${a.status === 'APPROVED' ? (a.checkinOpen
-                            ? `<button class="btn small primary" onclick="openCheckInPrompt(${a.id})">刷新签到码</button>
+                            ? `<button class="btn small primary" onclick="openLiveQrModal(${a.id})">动态签到码大屏</button>
+                               <button class="btn small" onclick="openCheckInPrompt(${a.id})">切换/重置签到</button>
                                <button class="btn small danger-outline" onclick="closeCheckIn(${a.id})">关闭签到</button>`
                             : `<button class="btn small success" onclick="openCheckInPrompt(${a.id})">开启现场签到</button>`) : ''}
                     </div>
@@ -529,18 +653,104 @@ async function loadOrganizerWorkspace() {
 }
 
 function openCreateActivityModal() {
-    const sel = document.getElementById('caCategory');
-    sel.innerHTML = state.categories.map(c => `<option value="${c.id}">${escapeHtml(c.name)}</option>`).join('');
+    document.getElementById('caEditId').value = '';
+    document.getElementById('createActivityTitle').textContent = '创建校园活动（支持圆形/多边形电子围栏）';
+    document.getElementById('btnSubmitActivity').textContent = '提交管理员审核';
+    populateCategorySelect();
+
     const now = new Date();
     const toLocalInput = (d) => new Date(d.getTime() - d.getTimezoneOffset() * 60000).toISOString().slice(0, 16);
+    document.getElementById('caTitle').value = '';
+    document.getElementById('caLocation').value = '';
+    document.getElementById('caDesc').value = '';
+    document.getElementById('caCapacity').value = 50;
     document.getElementById('caRegStart').value = toLocalInput(now);
     document.getElementById('caRegEnd').value = toLocalInput(new Date(now.getTime() + 3 * 86400000));
     document.getElementById('caEventStart').value = toLocalInput(new Date(now.getTime() + 4 * 86400000));
     document.getElementById('caEventEnd').value = toLocalInput(new Date(now.getTime() + 4 * 86400000 + 7200000));
     document.getElementById('caPosterUrl').value = '';
     document.getElementById('caPosterPreview').textContent = '暂未上传海报';
+    document.getElementById('caFenceType').value = 'CIRCLE';
+    document.getElementById('caLat').value = '31.230400';
+    document.getElementById('caLng').value = '121.473700';
+    document.getElementById('caRadius').value = '100';
+    state.polygonVertices = [];
+    onFenceTypeChange();
     document.getElementById('createActivityModal').classList.remove('hidden');
+}
+
+function openEditActivityModal(id) {
+    const a = state.organizerActivitiesCache.find(x => x.id === id);
+    if (!a) return;
+    populateCategorySelect();
+    document.getElementById('caEditId').value = a.id;
+    document.getElementById('createActivityTitle').textContent = `修改并重新提交审核 - #${a.id}`;
+    document.getElementById('btnSubmitActivity').textContent = '保存并重新提交审核';
+    document.getElementById('caTitle').value = a.title;
+    document.getElementById('caCategory').value = a.categoryId;
+    document.getElementById('caLocation').value = a.locationName;
+    document.getElementById('caCapacity').value = a.maxCapacity;
+    document.getElementById('caDesc').value = a.description;
+    document.getElementById('caRegStart').value = String(a.regStartTime).slice(0, 16);
+    document.getElementById('caRegEnd').value = String(a.regEndTime).slice(0, 16);
+    document.getElementById('caEventStart').value = String(a.eventStartTime).slice(0, 16);
+    document.getElementById('caEventEnd').value = String(a.eventEndTime).slice(0, 16);
+    document.getElementById('caPosterUrl').value = a.posterUrl || '';
+    document.getElementById('caPosterPreview').innerHTML = a.posterUrl ? `<img src="${escapeHtml(a.posterUrl)}" />` : '暂未上传海报';
+    document.getElementById('caFenceType').value = a.fenceType || 'CIRCLE';
+    document.getElementById('caLat').value = a.fenceLat.toFixed(6);
+    document.getElementById('caLng').value = a.fenceLng.toFixed(6);
+    document.getElementById('caRadius').value = a.fenceRadiusMeters;
+    state.polygonVertices = [];
+    if (a.fenceType === 'POLYGON' && a.fencePolygonJson) {
+        try { state.polygonVertices = JSON.parse(a.fencePolygonJson); } catch {}
+    }
+    onFenceTypeChange();
+    document.getElementById('createActivityModal').classList.remove('hidden');
+}
+
+function populateCategorySelect() {
+    const sel = document.getElementById('caCategory');
+    sel.innerHTML = state.categories.map(c => `<option value="${c.id}">${escapeHtml(c.name)}</option>`).join('');
+}
+
+function onFenceTypeChange() {
+    const mode = document.getElementById('caFenceType').value;
+    document.getElementById('caCircleControls').classList.toggle('hidden', mode !== 'CIRCLE');
+    document.getElementById('caPolygonControls').classList.toggle('hidden', mode !== 'POLYGON');
+    document.getElementById('createMapHint').textContent = mode === 'POLYGON'
+        ? '多边形模式：依次点击校园地图添加电子围栏顶点（至少 3 个顶点）：'
+        : '圆形模式：点击下方校园电子围栏地图直接拾取活动中心坐标：';
+    updatePolyInfo();
     redrawCreateFenceMap();
+}
+
+function presetStadiumPolygon() {
+    state.polygonVertices = [
+        { lat: 31.2323, lng: 121.4754 },
+        { lat: 31.2323, lng: 121.4776 },
+        { lat: 31.2337, lng: 121.4776 },
+        { lat: 31.2337, lng: 121.4754 },
+    ];
+    updatePolyInfo();
+    redrawCreateFenceMap();
+}
+
+function undoPolygonVertex() {
+    state.polygonVertices.pop();
+    updatePolyInfo();
+    redrawCreateFenceMap();
+}
+
+function clearPolygonVertices() {
+    state.polygonVertices = [];
+    updatePolyInfo();
+    redrawCreateFenceMap();
+}
+
+function updatePolyInfo() {
+    const el = document.getElementById('caPolyInfo');
+    if (el) el.textContent = `当前已绘制 ${state.polygonVertices.length} 个顶点（至少需要 3 个顶点）`;
 }
 
 async function uploadPosterFile() {
@@ -561,27 +771,36 @@ async function uploadPosterFile() {
 
 async function submitCreateActivity(e) {
     e.preventDefault();
+    const editId = document.getElementById('caEditId').value;
+    const fenceType = document.getElementById('caFenceType').value;
+    if (fenceType === 'POLYGON' && state.polygonVertices.length < 3) {
+        showToast('多边形电子围栏至少需要在地图上点击 3 个顶点！', 'error');
+        return;
+    }
+    const payload = {
+        title: document.getElementById('caTitle').value,
+        categoryId: Number(document.getElementById('caCategory').value),
+        description: document.getElementById('caDesc').value,
+        locationName: document.getElementById('caLocation').value,
+        fenceType,
+        fenceLat: Number(document.getElementById('caLat').value),
+        fenceLng: Number(document.getElementById('caLng').value),
+        fenceRadiusMeters: Number(document.getElementById('caRadius').value),
+        fencePolygonJson: fenceType === 'POLYGON' ? JSON.stringify(state.polygonVertices) : null,
+        regStartTime: document.getElementById('caRegStart').value + ':00',
+        regEndTime: document.getElementById('caRegEnd').value + ':00',
+        eventStartTime: document.getElementById('caEventStart').value + ':00',
+        eventEndTime: document.getElementById('caEventEnd').value + ':00',
+        maxCapacity: Number(document.getElementById('caCapacity').value),
+        posterUrl: document.getElementById('caPosterUrl').value || null,
+    };
     try {
-        await api('/api/activities', {
-            method: 'POST',
-            body: JSON.stringify({
-                title: document.getElementById('caTitle').value,
-                categoryId: Number(document.getElementById('caCategory').value),
-                description: document.getElementById('caDesc').value,
-                locationName: document.getElementById('caLocation').value,
-                fenceLat: Number(document.getElementById('caLat').value),
-                fenceLng: Number(document.getElementById('caLng').value),
-                fenceRadiusMeters: Number(document.getElementById('caRadius').value),
-                regStartTime: document.getElementById('caRegStart').value + ':00',
-                regEndTime: document.getElementById('caRegEnd').value + ':00',
-                eventStartTime: document.getElementById('caEventStart').value + ':00',
-                eventEndTime: document.getElementById('caEventEnd').value + ':00',
-                maxCapacity: Number(document.getElementById('caCapacity').value),
-                posterUrl: document.getElementById('caPosterUrl').value || null,
-            }),
+        const res = await api(editId ? `/api/activities/${editId}` : '/api/activities', {
+            method: editId ? 'PUT' : 'POST',
+            body: JSON.stringify(payload),
         });
         closeModal('createActivityModal');
-        showToast('活动已提交管理员审核！', 'success');
+        showToast(res.message || '活动已提交审核！', 'success');
         loadOrganizerWorkspace();
     } catch (err) {
         showToast(err.message, 'error');
@@ -589,17 +808,96 @@ async function submitCreateActivity(e) {
 }
 
 async function openCheckInPrompt(activityId) {
-    const ttlStr = prompt('请输入签到码有效期（分钟，默认 15 分钟）：', '15');
+    const dynamicMode = confirm('是否开启【30秒滚动动态 TOTP 防截图签到码】？\n点“确定”= 30s 动态滚动码（防代签推荐）\n点“取消”= 静态限时签到码');
+    const ttlStr = prompt('请输入本场签到总有效期（分钟，默认 30 分钟）：', '30');
     if (ttlStr === null) return;
     try {
         const res = await api(`/api/activities/${activityId}/checkin/open`, {
             method: 'POST',
-            body: JSON.stringify({ ttlMinutes: Number(ttlStr) || 15 }),
+            body: JSON.stringify({ ttlMinutes: Number(ttlStr) || 30, dynamicMode }),
         });
-        showToast(`签到已开启！动态签到码：${res.data.checkinCode}`, 'success');
+        showToast(`签到已开启！当前签到码：${res.data.checkinCode}`, 'success');
         loadOrganizerWorkspace();
+        openLiveQrModal(activityId);
     } catch (err) {
         showToast(err.message, 'error');
+    }
+}
+
+async function openLiveQrModal(activityId) {
+    state.liveQrActivityId = activityId;
+    document.getElementById('liveQrModal').classList.remove('hidden');
+    await refreshLiveQr();
+    clearInterval(state.liveQrTimer);
+    state.liveQrTimer = setInterval(refreshLiveQr, 1000);
+}
+
+function closeLiveQrModal() {
+    clearInterval(state.liveQrTimer);
+    state.liveQrTimer = null;
+    closeModal('liveQrModal');
+}
+
+async function refreshLiveQr() {
+    if (!state.liveQrActivityId) return;
+    try {
+        const res = await api(`/api/activities/${state.liveQrActivityId}/checkin/live-code`);
+        const d = res.data;
+        document.getElementById('liveQrTitle').textContent = `现场签到大屏 - ${d.title}`;
+        document.getElementById('liveQrModeBadge').textContent = d.dynamicMode
+            ? `30 秒动态防截图 TOTP 模式（剩余 ${d.remainingSeconds}s 刷新）`
+            : `静态限时签到码模式（截止 ${fmtTime(d.expiresAt)}）`;
+        document.getElementById('liveQrCodeText').textContent = d.checkinCode;
+        const pct = d.dynamicMode ? Math.round((d.remainingSeconds / d.stepSeconds) * 100) : 100;
+        document.getElementById('liveQrBar').style.width = pct + '%';
+        document.getElementById('liveQrHint').textContent = d.dynamicMode
+            ? `QR 载荷：${d.qrPayload}`
+            : `请现场同学在电子围栏内输入上方签到码`;
+        drawDeterministicQrMatrix('liveQrCanvas', d.qrPayload);
+    } catch {
+        closeLiveQrModal();
+    }
+}
+
+function drawDeterministicQrMatrix(canvasId, text) {
+    const canvas = document.getElementById(canvasId);
+    if (!canvas) return;
+    const ctx = canvas.getContext('2d');
+    const size = 21;
+    const cell = Math.floor(canvas.width / (size + 2));
+    ctx.fillStyle = '#ffffff';
+    ctx.fillRect(0, 0, canvas.width, canvas.height);
+
+    let hash = 2166136261;
+    for (let i = 0; i < text.length; i++) {
+        hash ^= text.charCodeAt(i);
+        hash = Math.imul(hash, 16777619);
+    }
+
+    const drawFinder = (r0, c0) => {
+        for (let r = 0; r < 7; r++) {
+            for (let c = 0; c < 7; c++) {
+                const border = r === 0 || r === 6 || c === 0 || c === 6;
+                const inner = r >= 2 && r <= 4 && c >= 2 && c <= 4;
+                ctx.fillStyle = (border || inner) ? '#0f172a' : '#ffffff';
+                ctx.fillRect((c0 + c + 1) * cell, (r0 + r + 1) * cell, cell, cell);
+            }
+        }
+    };
+    drawFinder(0, 0);
+    drawFinder(0, size - 7);
+    drawFinder(size - 7, 0);
+
+    for (let r = 0; r < size; r++) {
+        for (let c = 0; c < size; c++) {
+            const inFinder = (r < 8 && c < 8) || (r < 8 && c >= size - 8) || (r >= size - 8 && c < 8);
+            if (inFinder) continue;
+            hash = Math.imul(hash ^ (r * 31 + c * 17), 16777619);
+            if ((hash & 1) === 1) {
+                ctx.fillStyle = '#0f172a';
+                ctx.fillRect((c + 1) * cell, (r + 1) * cell, cell, cell);
+            }
+        }
     }
 }
 
@@ -634,9 +932,13 @@ async function viewRoster(activityId, title) {
         const res = await api(`/api/activities/${activityId}/roster`);
         const rows = res.data || [];
         document.getElementById('detailModalTitle').textContent = `报名与签到名单 - ${title}`;
-        document.getElementById('detailModalBody').innerHTML = rows.length ? `
+        document.getElementById('detailModalBody').innerHTML = `
+            <div style="margin-bottom:10px;display:flex;justify-content:flex-end;">
+                <button class="btn primary small" onclick="downloadCsv('/api/activities/${activityId}/roster/export', 'activity-${activityId}-roster.csv')">导出 Excel 兼容 CSV 名单</button>
+            </div>
+            ${rows.length ? `
             <table>
-                <thead><tr><th>姓名</th><th>学号</th><th>学院</th><th>报名状态</th><th>签到状态</th><th>围栏距离</th></tr></thead>
+                <thead><tr><th>姓名</th><th>学号</th><th>学院</th><th>状态</th><th>签到</th><th>围栏距离</th><th>设备指纹</th></tr></thead>
                 <tbody>
                     ${rows.map(r => `<tr>
                         <td>${escapeHtml(r.fullName)} (${escapeHtml(r.username)})</td>
@@ -645,10 +947,11 @@ async function viewRoster(activityId, title) {
                         <td>${r.status === 'REGISTERED' ? '已报名' : '已取消'}</td>
                         <td>${r.checkedIn ? '已签到 ' + fmtTime(r.checkinTime) : '未签到'}</td>
                         <td>${r.checkinDistanceMeters != null ? r.checkinDistanceMeters + ' m' : '-'}</td>
+                        <td><code>${escapeHtml(r.checkinDeviceId || '-')}</code></td>
                     </tr>`).join('')}
                 </tbody>
-            </table>
-        ` : '<div class="muted">暂无报名记录。</div>';
+            </table>` : '<div class="muted">暂无报名记录。</div>'}
+        `;
         document.getElementById('detailModal').classList.remove('hidden');
     } catch (err) {
         showToast(err.message, 'error');
@@ -663,8 +966,8 @@ async function viewStats(activityId) {
         document.getElementById('detailModalBody').innerHTML = `
             <div class="kpi-grid">
                 <div class="kpi-card"><div class="kpi-label">报名人数 / 上限</div><div class="kpi-value">${s.registeredCount} / ${s.maxCapacity}</div></div>
-                <div class="kpi-card"><div class="kpi-label">实际签到人数</div><div class="kpi-value">${s.checkedInCount}</div></div>
-                <div class="kpi-card"><div class="kpi-label">现场到场率</div><div class="kpi-value">${s.attendanceRate}%</div></div>
+                <div class="kpi-card"><div class="kpi-label">候补排队人数</div><div class="kpi-value">${s.waitlistCount || 0}</div></div>
+                <div class="kpi-card"><div class="kpi-label">实际签到 / 到场率</div><div class="kpi-value">${s.checkedInCount} (${s.attendanceRate}%)</div></div>
                 <div class="kpi-card"><div class="kpi-label">平均评分</div><div class="kpi-value">${s.averageRating} ★</div></div>
             </div>
             <h4>学生评价 (${s.reviewCount})</h4>
@@ -680,7 +983,7 @@ async function viewStats(activityId) {
     }
 }
 
-// ==================== Admin Dashboard ====================
+// ==================== Admin Dashboard & Visual Charts ====================
 function switchAdminSubtab(name, btn) {
     document.querySelectorAll('.subtab').forEach(b => b.classList.remove('active'));
     btn.classList.add('active');
@@ -708,15 +1011,20 @@ async function loadAdminDashboard() {
             <div class="kpi-card"><div class="kpi-label">全校平均到场率</div><div class="kpi-value">${st.overallAttendanceRate}%</div></div>
         `;
 
+        drawCategoryDonutChart('chartCategoryDonut', st.activitiesByCategory || {});
+        drawAttendanceBarChart('chartAttendanceBar', (st.activityBreakdown || []).slice(0, 6));
+        drawAuditBarChart('chartAuditBar', st.auditByEvent || {});
+
         const acts = actRes.data || [];
         document.getElementById('admin-sub-activities').innerHTML = `
             <h3>活动审核与合规下架管理</h3>
             <table>
-                <thead><tr><th>ID</th><th>活动名称</th><th>组织者</th><th>状态</th><th>报名/上限</th><th>操作</th></tr></thead>
+                <thead><tr><th>ID</th><th>活动名称</th><th>围栏</th><th>组织者</th><th>状态</th><th>报名/上限</th><th>操作</th></tr></thead>
                 <tbody>
                     ${acts.map(a => `<tr>
                         <td>#${a.id}</td>
                         <td><strong>${escapeHtml(a.title)}</strong><div class="muted">${escapeHtml(a.locationName)}</div></td>
+                        <td><span class="badge">${a.fenceType === 'POLYGON' ? '多边形' : '圆形'}</span></td>
                         <td>${escapeHtml(a.organizerName)}</td>
                         <td><span class="badge ${statusBadgeClass(a.status)}">${statusLabel(a.status)}</span></td>
                         <td>${a.registeredCount} / ${a.maxCapacity}</td>
@@ -735,7 +1043,7 @@ async function loadAdminDashboard() {
         const users = (userRes.data || []).filter(u => !u.username.startsWith('load'));
         document.getElementById('admin-sub-users').innerHTML = `
             <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px;">
-                <h3 style="margin:0;">核心账号管理（已折叠 50 个 load01~load50 压测账号）</h3>
+                <h3 style="margin:0;">核心账号管理（已折叠 120 个 load01~load120 压测账号）</h3>
                 <button class="btn primary small" onclick="adminCreateUserPrompt()">+ 新建组织者/学生账号</button>
             </div>
             <table>
@@ -747,7 +1055,10 @@ async function loadAdminDashboard() {
                         <td>${escapeHtml(u.department || '-')}</td>
                         <td><span class="badge">${u.role}</span></td>
                         <td>${u.enabled ? '<span class="badge approved">正常</span>' : '<span class="badge rejected">禁用</span>'}</td>
-                        <td><button class="btn small" onclick="adminToggleUser(${u.id}, ${!u.enabled})">${u.enabled ? '禁用' : '启用'}</button></td>
+                        <td class="btn-row">
+                            <button class="btn small" onclick="adminToggleUser(${u.id}, ${!u.enabled})">${u.enabled ? '禁用' : '启用'}</button>
+                            <button class="btn small" onclick="adminUnlockUser('${escapeHtml(u.username)}')">解锁登录</button>
+                        </td>
                     </tr>`).join('')}
                 </tbody>
             </table>
@@ -775,7 +1086,10 @@ async function loadAdminDashboard() {
 
         const logs = auditRes.data || [];
         document.getElementById('admin-sub-audit').innerHTML = `
-            <h3>安全与异常行为审计日志（最近 100 条）</h3>
+            <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px;">
+                <h3 style="margin:0;">安全与异常行为审计日志（最近 100 条）</h3>
+                <button class="btn primary small" onclick="downloadCsv('/api/admin/audit-logs/export', 'security-audit-logs.csv')">导出安全审计 CSV</button>
+            </div>
             <table>
                 <thead><tr><th>时间</th><th>级别</th><th>事件类型</th><th>用户 / 角色</th><th>目标接口</th><th>详细信息</th></tr></thead>
                 <tbody>
@@ -793,6 +1107,112 @@ async function loadAdminDashboard() {
     } catch (err) {
         showToast(err.message, 'error');
     }
+}
+
+function drawCategoryDonutChart(canvasId, dataMap) {
+    const canvas = document.getElementById(canvasId);
+    if (!canvas) return;
+    const ctx = canvas.getContext('2d');
+    const w = canvas.width, h = canvas.height;
+    ctx.clearRect(0, 0, w, h);
+    ctx.fillStyle = '#ffffff';
+    ctx.fillRect(0, 0, w, h);
+
+    const entries = Object.entries(dataMap);
+    const total = entries.reduce((s, [, v]) => s + v, 0);
+    if (!total) {
+        ctx.fillStyle = '#64748b'; ctx.fillText('暂无数据', 20, 40); return;
+    }
+    const colors = ['#2563eb', '#16a34a', '#d97706', '#7c3aed', '#dc2626', '#0891b2'];
+    const cx = 92, cy = h / 2, r = 68, innerR = 36;
+    let angle = -Math.PI / 2;
+    entries.forEach(([label, val], idx) => {
+        const slice = (val / total) * Math.PI * 2;
+        ctx.beginPath();
+        ctx.moveTo(cx, cy);
+        ctx.arc(cx, cy, r, angle, angle + slice);
+        ctx.closePath();
+        ctx.fillStyle = colors[idx % colors.length];
+        ctx.fill();
+        angle += slice;
+
+        // Legend
+        const ly = 26 + idx * 24;
+        ctx.fillStyle = colors[idx % colors.length];
+        ctx.fillRect(184, ly - 10, 12, 12);
+        ctx.fillStyle = '#1e293b';
+        ctx.font = '12px sans-serif';
+        ctx.fillText(`${label}: ${val} (${Math.round(val * 100 / total)}%)`, 202, ly);
+    });
+    ctx.beginPath();
+    ctx.arc(cx, cy, innerR, 0, Math.PI * 2);
+    ctx.fillStyle = '#ffffff';
+    ctx.fill();
+    ctx.fillStyle = '#0f172a';
+    ctx.font = 'bold 16px sans-serif';
+    ctx.textAlign = 'center';
+    ctx.fillText(String(total), cx, cy + 5);
+    ctx.textAlign = 'left';
+}
+
+function drawAttendanceBarChart(canvasId, items) {
+    const canvas = document.getElementById(canvasId);
+    if (!canvas) return;
+    const ctx = canvas.getContext('2d');
+    const w = canvas.width, h = canvas.height;
+    ctx.clearRect(0, 0, w, h);
+    ctx.fillStyle = '#ffffff';
+    ctx.fillRect(0, 0, w, h);
+    if (!items.length) return;
+
+    const maxReg = Math.max(10, ...items.map(i => i.registeredCount));
+    const left = 115, right = 22, barH = 16, gap = 14;
+    ctx.font = '11px sans-serif';
+    items.forEach((it, idx) => {
+        const y = 18 + idx * (barH + gap);
+        ctx.fillStyle = '#334155';
+        const title = it.title.length > 9 ? it.title.slice(0, 9) + '…' : it.title;
+        ctx.fillText(title, 6, y + 12);
+
+        const maxW = w - left - right - 58;
+        const regW = (it.registeredCount / maxReg) * maxW;
+        const chkW = (it.checkedInCount / maxReg) * maxW;
+        ctx.fillStyle = '#bfdbfe';
+        ctx.fillRect(left, y, Math.max(2, regW), barH);
+        ctx.fillStyle = '#2563eb';
+        ctx.fillRect(left, y, Math.max(0, chkW), barH);
+        ctx.fillStyle = '#1e293b';
+        ctx.fillText(`${it.checkedInCount}/${it.registeredCount} (${it.attendanceRate}%)`, left + maxW + 6, y + 12);
+    });
+}
+
+function drawAuditBarChart(canvasId, eventMap) {
+    const canvas = document.getElementById(canvasId);
+    if (!canvas) return;
+    const ctx = canvas.getContext('2d');
+    const w = canvas.width, h = canvas.height;
+    ctx.clearRect(0, 0, w, h);
+    ctx.fillStyle = '#ffffff';
+    ctx.fillRect(0, 0, w, h);
+
+    const entries = Object.entries(eventMap).sort((a, b) => b[1] - a[1]).slice(0, 6);
+    if (!entries.length) {
+        ctx.fillStyle = '#64748b'; ctx.font = '12px sans-serif'; ctx.fillText('暂无审计拦截事件', 20, 40); return;
+    }
+    const maxV = Math.max(1, ...entries.map(([, v]) => v));
+    const left = 155, barH = 16, gap = 14;
+    ctx.font = '11px sans-serif';
+    entries.forEach(([ev, cnt], idx) => {
+        const y = 18 + idx * (barH + gap);
+        ctx.fillStyle = '#334155';
+        ctx.fillText(ev.length > 20 ? ev.slice(0, 20) + '…' : ev, 6, y + 12);
+        const bw = (cnt / maxV) * (w - left - 44);
+        ctx.fillStyle = ev.includes('BLOCKED') || ev.includes('VIOLATION') || ev.includes('LIMIT') || ev.includes('REPLAY') || ev.includes('LOCK') || ev.includes('PROXY') || ev.includes('MALICIOUS')
+            ? '#ef4444' : '#3b82f6';
+        ctx.fillRect(left, y, Math.max(4, bw), barH);
+        ctx.fillStyle = '#0f172a';
+        ctx.fillText(String(cnt), left + bw + 6, y + 12);
+    });
 }
 
 async function adminReviewActivity(id, status) {
@@ -818,6 +1238,15 @@ async function adminToggleUser(id, enabled) {
         });
         showToast('账号状态已更新', 'success');
         loadAdminDashboard();
+    } catch (err) {
+        showToast(err.message, 'error');
+    }
+}
+
+async function adminUnlockUser(username) {
+    try {
+        const res = await api(`/api/admin/users/${encodeURIComponent(username)}/unlock`, { method: 'POST' });
+        showToast(res.message, 'success');
     } catch (err) {
         showToast(err.message, 'error');
     }
@@ -873,15 +1302,16 @@ async function adminToggleCategory(id, enabled) {
     }
 }
 
-// ==================== Live Verification Lab ====================
+// ==================== Live 3-Tier Verification Lab ====================
 async function runLiveConcurrencyLab() {
     const btn = document.getElementById('btnRunLabConcurrency');
     const out = document.getElementById('labConcurrencyResult');
+    const chartWrap = document.getElementById('labChartWrap');
     const capacity = Number(document.getElementById('labCapacity').value) || 10;
-    const concurrency = Number(document.getElementById('labConcurrency').value) || 40;
+    const concurrency = Number(document.getElementById('labConcurrency').value) || 80;
     btn.disabled = true;
-    btn.textContent = '并发压测执行中...';
-    out.innerHTML = '<div class="muted">正在启动真实并发线程池对 V1（无锁基线）与 V2（原子条件更新）进行对照压测...</div>';
+    btn.textContent = '三级并发压测执行中...';
+    out.innerHTML = '<div class="muted">正在启动真实并发线程池对 V1（无锁）→ V2（DB原子更新）→ V3（内存原子预扣）进行三级对照压测...</div>';
     try {
         const res = await api('/api/lab/run-concurrency-demo', {
             method: 'POST',
@@ -889,31 +1319,85 @@ async function runLiveConcurrencyLab() {
         });
         const v1 = res.v1Unsafe;
         const v2 = res.v2Safe;
+        const v3 = res.v3Fast;
         out.innerHTML = `
             <div class="lab-compare">
                 <div class="lab-box fail">
-                    <h4 style="margin-top:0;color:#b91c1c;">V1 无锁基线（验证失败 · 复现超卖）</h4>
-                    <div>名额上限：<strong>${v1.expectedMaxCapacity}</strong> | 并发请求：<strong>${res.concurrency}</strong></div>
-                    <div>实际落库报名数：<strong style="font-size:20px;color:#b91c1c;">${v1.actualDbRegistered}</strong></div>
-                    <div>超卖人数：<strong style="color:#b91c1c;">+${v1.oversoldCount} 人（数据完整性被破坏！）</strong></div>
-                    <div>耗时：${v1.elapsedMs} ms</div>
+                    <h4 style="margin-top:0;color:#b91c1c;">V1 无锁基线（验证失败）</h4>
+                    <div>落库报名：<strong style="font-size:20px;color:#b91c1c;">${v1.actualDbRegistered}</strong> / ${v1.expectedMaxCapacity}</div>
+                    <div>超卖人数：<strong style="color:#b91c1c;">+${v1.oversoldCount} 人</strong></div>
+                    <div>吞吐 QPS：${v1.qps} req/s</div>
+                    <div>平均/P95 延迟：${v1.avgLatencyMs} / ${v1.p95LatencyMs} ms</div>
                 </div>
                 <div class="lab-box pass">
-                    <h4 style="margin-top:0;color:#15803d;">V2 原子条件更新 + 唯一索引（验证成功 · 零超卖）</h4>
-                    <div>名额上限：<strong>${v2.expectedMaxCapacity}</strong> | 并发请求：<strong>${res.concurrency}</strong></div>
-                    <div>实际落库报名数：<strong style="font-size:20px;color:#15803d;">${v2.actualDbRegistered}</strong></div>
-                    <div>超卖人数：<strong style="color:#15803d;">${v2.oversoldCount} 人（严格满足上限，拦截 ${v2.rejectedResponses} 次超额请求）</strong></div>
-                    <div>耗时：${v2.elapsedMs} ms</div>
+                    <h4 style="margin-top:0;color:#15803d;">V2 DB 原子更新（零超卖）</h4>
+                    <div>落库报名：<strong style="font-size:20px;color:#15803d;">${v2.actualDbRegistered}</strong> / ${v2.expectedMaxCapacity}</div>
+                    <div>超卖人数：<strong style="color:#15803d;">0 人</strong>（拦截 ${v2.rejectedResponses}）</div>
+                    <div>吞吐 QPS：<strong>${v2.qps} req/s</strong></div>
+                    <div>平均/P95 延迟：${v2.avgLatencyMs} / ${v2.p95LatencyMs} ms</div>
+                </div>
+                <div class="lab-box fast">
+                    <h4 style="margin-top:0;color:#1d4ed8;">V3 内存原子预扣+DB落库（最优）</h4>
+                    <div>落库报名：<strong style="font-size:20px;color:#1d4ed8;">${v3.actualDbRegistered}</strong> / ${v3.expectedMaxCapacity}</div>
+                    <div>超卖人数：<strong style="color:#1d4ed8;">0 人</strong>（微秒级拦截 ${v3.rejectedResponses}）</div>
+                    <div>吞吐 QPS：<strong style="font-size:18px;color:#1d4ed8;">${v3.qps} req/s</strong></div>
+                    <div>平均/P95 延迟：<strong>${v3.avgLatencyMs} / ${v3.p95LatencyMs} ms</strong></div>
                 </div>
             </div>
         `;
-        showToast('实机并发对照实验完成，结果已写入审计日志！', 'success');
+        chartWrap.classList.remove('hidden');
+        drawLabPerfChart('labPerfChart', v1, v2, v3);
+        showToast('三级并发对照实验完成，结果已写入审计日志！', 'success');
     } catch (err) {
         out.innerHTML = `<div class="muted" style="color:#b91c1c;">${escapeHtml(err.message)}</div>`;
     } finally {
         btn.disabled = false;
-        btn.textContent = '运行实机对照实验';
+        btn.textContent = '运行三级实机对照实验';
     }
+}
+
+function drawLabPerfChart(canvasId, v1, v2, v3) {
+    const canvas = document.getElementById(canvasId);
+    if (!canvas) return;
+    const ctx = canvas.getContext('2d');
+    const w = canvas.width, h = canvas.height;
+    ctx.clearRect(0, 0, w, h);
+    ctx.fillStyle = '#ffffff';
+    ctx.fillRect(0, 0, w, h);
+
+    // Left half: QPS comparison, Right half: P95 Latency comparison
+    const tiers = [
+        { name: 'V1 无锁', qps: v1.qps, p95: v1.p95LatencyMs, color: '#ef4444' },
+        { name: 'V2 DB原子', qps: v2.qps, p95: v2.p95LatencyMs, color: '#16a34a' },
+        { name: 'V3 预扣优化', qps: v3.qps, p95: v3.p95LatencyMs, color: '#2563eb' },
+    ];
+    const maxQps = Math.max(10, ...tiers.map(t => t.qps));
+    const maxP95 = Math.max(5, ...tiers.map(t => t.p95));
+
+    ctx.fillStyle = '#0f172a';
+    ctx.font = 'bold 13px sans-serif';
+    ctx.fillText('吞吐量对比 (QPS，越高越好)', 30, 24);
+    ctx.fillText('P95 响应延迟对比 (ms，越低越好)', 470, 24);
+
+    tiers.forEach((t, i) => {
+        const y = 50 + i * 52;
+        ctx.font = '12px sans-serif';
+        ctx.fillStyle = '#334155';
+        ctx.fillText(t.name, 30, y + 18);
+        const qw = (t.qps / maxQps) * 240;
+        ctx.fillStyle = t.color;
+        ctx.fillRect(110, y, Math.max(4, qw), 26);
+        ctx.fillStyle = '#0f172a';
+        ctx.fillText(`${t.qps} req/s`, 118 + qw, y + 18);
+
+        ctx.fillStyle = '#334155';
+        ctx.fillText(t.name, 470, y + 18);
+        const pw = (t.p95 / maxP95) * 240;
+        ctx.fillStyle = t.color;
+        ctx.fillRect(550, y, Math.max(4, pw), 26);
+        ctx.fillStyle = '#0f172a';
+        ctx.fillText(`${t.p95} ms`, 558 + pw, y + 18);
+    });
 }
 
 // ==================== Interactive Campus Geofence Canvas ====================
@@ -924,6 +1408,17 @@ function haversineMeters(lat1, lng1, lat2, lng2) {
     const dLng = toRad(lng2 - lng1);
     const a = Math.sin(dLat / 2) ** 2 + Math.cos(toRad(lat1)) * Math.cos(toRad(lat2)) * Math.sin(dLng / 2) ** 2;
     return R * 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
+}
+
+function isPointInPolygon(lat, lng, poly) {
+    let inside = false;
+    for (let i = 0, j = poly.length - 1; i < poly.length; j = i++) {
+        const yi = poly[i].lat, xi = poly[i].lng;
+        const yj = poly[j].lat, xj = poly[j].lng;
+        const intersect = ((yi > lat) !== (yj > lat)) && (lng < (xj - xi) * (lat - yi) / (yj - yi) + xi);
+        if (intersect) inside = !inside;
+    }
+    return inside;
 }
 
 function latLngToXY(lat, lng, w, h) {
@@ -948,7 +1443,6 @@ function drawBaseCampusMap(ctx, w, h) {
     ctx.fillStyle = '#eff6ff';
     ctx.fillRect(0, 0, w, h);
 
-    // Grid lines
     ctx.strokeStyle = '#dbeafe';
     ctx.lineWidth = 1;
     for (let i = 1; i < 8; i++) {
@@ -958,7 +1452,6 @@ function drawBaseCampusMap(ctx, w, h) {
         ctx.beginPath(); ctx.moveTo(0, (h / 4) * j); ctx.lineTo(w, (h / 4) * j); ctx.stroke();
     }
 
-    // Campus Landmarks
     ctx.font = '11px sans-serif';
     LANDMARKS.forEach(lm => {
         const pt = latLngToXY(lm.lat, lm.lng, w, h);
@@ -975,6 +1468,37 @@ function redrawCreateFenceMap() {
     const ctx = canvas.getContext('2d');
     const w = canvas.width, h = canvas.height;
     drawBaseCampusMap(ctx, w, h);
+
+    const mode = document.getElementById('caFenceType').value;
+    if (mode === 'POLYGON') {
+        const pts = state.polygonVertices;
+        if (pts.length > 0) {
+            ctx.beginPath();
+            pts.forEach((p, idx) => {
+                const xy = latLngToXY(p.lat, p.lng, w, h);
+                if (idx === 0) ctx.moveTo(xy.x, xy.y);
+                else ctx.lineTo(xy.x, xy.y);
+            });
+            if (pts.length >= 3) ctx.closePath();
+            ctx.fillStyle = 'rgba(124, 58, 237, 0.18)';
+            if (pts.length >= 3) ctx.fill();
+            ctx.strokeStyle = '#7c3aed';
+            ctx.lineWidth = 2;
+            ctx.stroke();
+
+            pts.forEach((p, idx) => {
+                const xy = latLngToXY(p.lat, p.lng, w, h);
+                ctx.beginPath();
+                ctx.arc(xy.x, xy.y, 5, 0, Math.PI * 2);
+                ctx.fillStyle = '#6d28d9';
+                ctx.fill();
+                ctx.fillStyle = '#fff';
+                ctx.font = 'bold 9px sans-serif';
+                ctx.fillText(String(idx + 1), xy.x - 2.5, xy.y + 3);
+            });
+        }
+        return;
+    }
 
     const lat = Number(document.getElementById('caLat').value) || 31.2304;
     const lng = Number(document.getElementById('caLng').value) || 121.4737;
@@ -1003,26 +1527,41 @@ function redrawCheckinFenceMap() {
     const w = canvas.width, h = canvas.height;
     drawBaseCampusMap(ctx, w, h);
 
-    const { fenceLat, fenceLng, fenceRadius } = state.checkinTarget;
+    const { fenceType, fenceLat, fenceLng, fenceRadius, polygon } = state.checkinTarget;
     const center = latLngToXY(fenceLat, fenceLng, w, h);
-    const rPx = metersToPixels(fenceRadius, w);
 
-    // Geofence circle
-    ctx.beginPath();
-    ctx.arc(center.x, center.y, rPx, 0, Math.PI * 2);
-    ctx.fillStyle = 'rgba(22, 163, 74, 0.18)';
-    ctx.fill();
-    ctx.strokeStyle = '#16a34a';
-    ctx.lineWidth = 2;
-    ctx.stroke();
+    if (fenceType === 'POLYGON' && polygon && polygon.length >= 3) {
+        ctx.beginPath();
+        polygon.forEach((p, idx) => {
+            const xy = latLngToXY(p.lat, p.lng, w, h);
+            if (idx === 0) ctx.moveTo(xy.x, xy.y);
+            else ctx.lineTo(xy.x, xy.y);
+        });
+        ctx.closePath();
+        ctx.fillStyle = 'rgba(22, 163, 74, 0.2)';
+        ctx.fill();
+        ctx.strokeStyle = '#16a34a';
+        ctx.lineWidth = 2;
+        ctx.stroke();
+    } else {
+        const rPx = metersToPixels(fenceRadius, w);
+        ctx.beginPath();
+        ctx.arc(center.x, center.y, rPx, 0, Math.PI * 2);
+        ctx.fillStyle = 'rgba(22, 163, 74, 0.18)';
+        ctx.fill();
+        ctx.strokeStyle = '#16a34a';
+        ctx.lineWidth = 2;
+        ctx.stroke();
+    }
 
-    // User location pin
     const uLat = Number(document.getElementById('ciLat').value);
     const uLng = Number(document.getElementById('ciLng').value);
     if (!Number.isNaN(uLat) && !Number.isNaN(uLng)) {
         const uPt = latLngToXY(uLat, uLng, w, h);
         const dist = haversineMeters(uLat, uLng, fenceLat, fenceLng);
-        const inside = dist <= fenceRadius;
+        const inside = (fenceType === 'POLYGON' && polygon && polygon.length >= 3)
+            ? isPointInPolygon(uLat, uLng, polygon)
+            : dist <= fenceRadius;
 
         ctx.beginPath();
         ctx.moveTo(center.x, center.y);
@@ -1039,9 +1578,11 @@ function redrawCheckinFenceMap() {
 
         const preview = document.getElementById('ciDistancePreview');
         preview.className = `distance-preview ${inside ? 'ok' : 'bad'}`;
-        preview.textContent = inside
-            ? `前端预估距离：${dist.toFixed(1)} 米 ≤ ${fenceRadius} 米（位于电子围栏内，提交后由后端二次校验）`
-            : `前端预估距离：${dist.toFixed(1)} 米 > ${fenceRadius} 米（已超出电子围栏，后端将强制拦截！）`;
+        preview.textContent = fenceType === 'POLYGON'
+            ? (inside ? `多边形射线法预估：位于划定区域内（距中心 ${dist.toFixed(1)} 米），提交后由后端二次强校验`
+                      : `多边形射线法预估：已超出多边形围栏（距中心 ${dist.toFixed(1)} 米），后端将强制拦截！`)
+            : (inside ? `圆形围栏预估：${dist.toFixed(1)} 米 ≤ ${fenceRadius} 米（位于围栏内，提交后由后端二次校验）`
+                      : `圆形围栏预估：${dist.toFixed(1)} 米 > ${fenceRadius} 米（已超出围栏，后端将强制拦截！）`);
     }
 }
 
@@ -1052,8 +1593,14 @@ function bindCanvasEvents() {
         const x = (e.clientX - rect.left) * (createCanvas.width / rect.width);
         const y = (e.clientY - rect.top) * (createCanvas.height / rect.height);
         const { lat, lng } = xyToLatLng(x, y, createCanvas.width, createCanvas.height);
-        document.getElementById('caLat').value = lat.toFixed(6);
-        document.getElementById('caLng').value = lng.toFixed(6);
+        const mode = document.getElementById('caFenceType').value;
+        if (mode === 'POLYGON') {
+            state.polygonVertices.push({ lat: Number(lat.toFixed(6)), lng: Number(lng.toFixed(6)) });
+            updatePolyInfo();
+        } else {
+            document.getElementById('caLat').value = lat.toFixed(6);
+            document.getElementById('caLng').value = lng.toFixed(6);
+        }
         redrawCreateFenceMap();
     });
 

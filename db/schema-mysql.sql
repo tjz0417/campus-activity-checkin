@@ -1,4 +1,4 @@
--- Campus Activity Registration & Check-in System (MySQL 8.0 Reference DDL)
+-- Campus Activity Registration & Check-in System (MySQL 8.0 Reference DDL - v2.0)
 CREATE DATABASE IF NOT EXISTS campus_activity DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci;
 USE campus_activity;
 
@@ -29,9 +29,11 @@ CREATE TABLE IF NOT EXISTS activities (
     organizer_id BIGINT NOT NULL,
     description TEXT NOT NULL,
     location_name VARCHAR(128) NOT NULL,
+    fence_type VARCHAR(16) NOT NULL DEFAULT 'CIRCLE' COMMENT 'CIRCLE or POLYGON',
     fence_lat DOUBLE NOT NULL,
     fence_lng DOUBLE NOT NULL,
     fence_radius_meters DOUBLE NOT NULL DEFAULT 100.0,
+    fence_polygon_json TEXT COMMENT 'JSON array of {lat, lng} vertices for POLYGON geofence',
     event_start_time DATETIME NOT NULL,
     event_end_time DATETIME NOT NULL,
     reg_start_time DATETIME NOT NULL,
@@ -44,6 +46,8 @@ CREATE TABLE IF NOT EXISTS activities (
     checkin_open BOOLEAN NOT NULL DEFAULT FALSE,
     checkin_code VARCHAR(32),
     checkin_code_expires_at DATETIME,
+    dynamic_checkin_enabled BOOLEAN NOT NULL DEFAULT FALSE,
+    checkin_secret VARCHAR(64),
     version BIGINT NOT NULL DEFAULT 0,
     created_at DATETIME NOT NULL,
     updated_at DATETIME NOT NULL,
@@ -63,9 +67,22 @@ CREATE TABLE IF NOT EXISTS registrations (
     checkin_lat DOUBLE,
     checkin_lng DOUBLE,
     checkin_distance_meters DOUBLE,
+    checkin_device_id VARCHAR(128),
     UNIQUE KEY uk_activity_student (activity_id, student_id),
     CONSTRAINT fk_reg_activity FOREIGN KEY (activity_id) REFERENCES activities(id),
     CONSTRAINT fk_reg_student FOREIGN KEY (student_id) REFERENCES users(id)
+) ENGINE=InnoDB;
+
+CREATE TABLE IF NOT EXISTS activity_waitlists (
+    id BIGINT AUTO_INCREMENT PRIMARY KEY,
+    activity_id BIGINT NOT NULL,
+    student_id BIGINT NOT NULL,
+    status VARCHAR(20) NOT NULL COMMENT 'WAITING, PROMOTED, CANCELLED',
+    created_at DATETIME NOT NULL,
+    promoted_at DATETIME,
+    UNIQUE KEY uk_waitlist_activity_student (activity_id, student_id),
+    CONSTRAINT fk_waitlist_activity FOREIGN KEY (activity_id) REFERENCES activities(id),
+    CONSTRAINT fk_waitlist_student FOREIGN KEY (student_id) REFERENCES users(id)
 ) ENGINE=InnoDB;
 
 CREATE TABLE IF NOT EXISTS activity_notices (

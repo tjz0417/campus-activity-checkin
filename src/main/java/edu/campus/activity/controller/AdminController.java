@@ -8,15 +8,20 @@ import edu.campus.activity.security.AuthHelper;
 import edu.campus.activity.security.AuthenticatedUser;
 import edu.campus.activity.service.ActivityService;
 import edu.campus.activity.service.AuditLogService;
+import edu.campus.activity.service.LoginProtectionService;
 import jakarta.servlet.http.HttpServletRequest;
 import jakarta.validation.Valid;
 import jakarta.validation.constraints.NotBlank;
 import jakarta.validation.constraints.NotNull;
 import jakarta.validation.constraints.Size;
+import org.springframework.http.HttpHeaders;
 import org.springframework.http.HttpStatus;
+import org.springframework.http.MediaType;
+import org.springframework.http.ResponseEntity;
 import org.springframework.security.crypto.password.PasswordEncoder;
 import org.springframework.web.bind.annotation.*;
 
+import java.nio.charset.StandardCharsets;
 import java.time.LocalDateTime;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -31,6 +36,7 @@ public class AdminController {
     private final ActivityCategoryRepository categoryRepository;
     private final PasswordEncoder passwordEncoder;
     private final AuditLogService auditLogService;
+    private final LoginProtectionService loginProtectionService;
     private final AuthHelper authHelper;
 
     public AdminController(ActivityService activityService,
@@ -38,12 +44,14 @@ public class AdminController {
                            ActivityCategoryRepository categoryRepository,
                            PasswordEncoder passwordEncoder,
                            AuditLogService auditLogService,
+                           LoginProtectionService loginProtectionService,
                            AuthHelper authHelper) {
         this.activityService = activityService;
         this.userRepository = userRepository;
         this.categoryRepository = categoryRepository;
         this.passwordEncoder = passwordEncoder;
         this.auditLogService = auditLogService;
+        this.loginProtectionService = loginProtectionService;
         this.authHelper = authHelper;
     }
 
@@ -127,6 +135,15 @@ public class AdminController {
         return Map.of("success", true, "message", "账号信息已更新");
     }
 
+    @PostMapping("/users/{username}/unlock")
+    public Map<String, Object> unlockUserLogin(@PathVariable String username, HttpServletRequest request) {
+        AuthenticatedUser admin = authHelper.requireRole(request, Role.ADMIN);
+        loginProtectionService.clear(username);
+        auditLogService.record("ADMIN_LOGIN_UNLOCK", "INFO", admin.username(), admin.role().name(),
+                admin.clientIp(), "POST /api/admin/users/" + username + "/unlock", "手动解除账号登录锁定: " + username);
+        return Map.of("success", true, "message", "已解除账号 " + username + " 的登录锁定");
+    }
+
     @GetMapping("/categories")
     public Map<String, Object> listAllCategories(HttpServletRequest request) {
         authHelper.requireRole(request, Role.ADMIN);
@@ -177,6 +194,16 @@ public class AdminController {
     public Map<String, Object> auditLogs(HttpServletRequest request) {
         authHelper.requireRole(request, Role.ADMIN);
         return Map.of("success", true, "data", auditLogService.latestLogs());
+    }
+
+    @GetMapping("/audit-logs/export")
+    public ResponseEntity<byte[]> exportAuditLogsCsv(HttpServletRequest request) {
+        authHelper.requireRole(request, Role.ADMIN);
+        String csv = activityService.exportAuditLogsCsv();
+        return ResponseEntity.ok()
+                .header(HttpHeaders.CONTENT_DISPOSITION, "attachment; filename=security-audit-logs.csv")
+                .contentType(new MediaType("text", "csv", StandardCharsets.UTF_8))
+                .body(csv.getBytes(StandardCharsets.UTF_8));
     }
 
     public record UpdateStatusRequest(@NotNull ActivityStatus status, String remark) {}

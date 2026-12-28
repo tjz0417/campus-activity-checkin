@@ -10,7 +10,7 @@ spring:
     username: sa
     password: ""
     hikari:
-      maximum-pool-size: 30
+      maximum-pool-size: 40
   h2:
     console:
       enabled: true
@@ -39,3 +39,7 @@ app:
     enabled: true
   security:
     checkin-max-attempts-per-minute: 5
+    login-max-failures: 5
+    login-lock-minutes: 5
+    totp-step-seconds: 30
+    max-checkins-per-device: 2

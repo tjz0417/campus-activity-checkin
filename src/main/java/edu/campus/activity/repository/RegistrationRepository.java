@@ -31,7 +31,8 @@ public interface RegistrationRepository extends JpaRepository<Registration, Long
 
     @Modifying(clearAutomatically = true, flushAutomatically = true)
     @Query("UPDATE Registration r SET r.checkedIn = true, r.checkinTime = :now, " +
-           "r.checkinLat = :lat, r.checkinLng = :lng, r.checkinDistanceMeters = :dist " +
+           "r.checkinLat = :lat, r.checkinLng = :lng, r.checkinDistanceMeters = :dist, " +
+           "r.checkinDeviceId = :deviceId " +
            "WHERE r.activityId = :activityId AND r.studentId = :studentId " +
            "AND r.status = 'REGISTERED' AND r.checkedIn = false")
     int markCheckedInAtomically(@Param("activityId") Long activityId,
@@ -39,5 +40,8 @@ public interface RegistrationRepository extends JpaRepository<Registration, Long
                                 @Param("now") LocalDateTime now,
                                 @Param("lat") double lat,
                                 @Param("lng") double lng,
-                                @Param("dist") double dist);
+                                @Param("dist") double dist,
+                                @Param("deviceId") String deviceId);
+
+    long countByActivityIdAndCheckedInTrueAndCheckinDeviceIdAndStudentIdNot(Long activityId, String checkinDeviceId, Long studentId);
 }
